@@ -1,0 +1,13 @@
+# raw data and caches (rebuilt by the pipeline)
+data/raw_audio/
+*.m4a
+*.sqlite
+# model artifacts
+*.gguf
+*.safetensors
+outputs/
+# python
+__pycache__/
+.venv/
+.ipynb_checkpoints/
+.env
