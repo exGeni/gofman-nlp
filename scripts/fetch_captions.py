@@ -1,4 +1,4 @@
-"""Fetch YouTube auto-captions (track `ru`) for every video of the channel.
+"""Fetch the original YouTube auto-captions (`*-orig` track) for every video of the channel.
 
 The `ru` auto-caption track of this channel is the original Russian speech
 recognition (YouTube mislabels the original as English; the English track is a
@@ -32,6 +32,7 @@ OUT = DATA / "transcripts"
 LISTING = DATA / "listing.tsv"
 QUEUE = DATA / "whisper_queue.txt"
 CHECKS = DATA / "caption_checks.tsv"
+DEFERRED = DATA / "ru_deferred.txt"  # original track not Russian; needs the throttled ru translation
 MAX_CONSECUTIVE_FAILS = 6
 BACKOFF_MIN = [2, 5, 10, 20, 30, 30]
 
@@ -94,13 +95,19 @@ def list_channel() -> list[dict]:
 
 
 def fetch_one(vid: str, tmp: Path) -> tuple[dict | None, list[tuple[int, str]] | None, str]:
-    """Download metadata + ru auto-captions. Returns (meta, lines, error)."""
+    """Download metadata + the ORIGINAL auto-caption track. Returns (meta, lines, error).
+
+    YouTube labels the original speech-recognition track `<lang>-orig` and often
+    guesses the language wrong for this channel (en-US-orig, uk-orig) although the
+    text is Russian. The plain `ru` track is a machine translation of it (`tlang=ru`)
+    and the translation endpoint is the one YouTube throttles with HTTP 429.
+    """
     proc = subprocess.run(
         [
             "yt-dlp", "--no-update", "--encoding", "utf-8", "--skip-download", "--no-simulate",
-            "--write-auto-subs", "--sub-langs", "ru", "--sub-format", "json3",
+            "--write-auto-subs", "--sub-langs", ".*-orig", "--sub-format", "json3",
             "--sleep-subtitles", "2",
-            "--print", "%(id)s\t%(upload_date)s\t%(duration)s\t%(automatic_captions.ru.0.ext|NONE)s\t%(title)s",
+            "--print", "%(id)s\t%(upload_date)s\t%(duration)s\t%(language|NA)s\t%(title)s",
             "-o", str(tmp / "%(id)s.%(ext)s"),
             f"https://www.youtube.com/watch?v={vid}",
         ],
@@ -116,15 +123,34 @@ def fetch_one(vid: str, tmp: Path) -> tuple[dict | None, list[tuple[int, str]] |
         "duration": first[2] if len(first) > 2 else "NA",
         "title": first[4] if len(first) > 4 else "",
     }
-    ru_listed = len(first) > 3 and first[3] != "NONE"
-    sub = tmp / f"{vid}.ru.json3"
-    if not sub.exists():
-        if ru_listed:
-            # the ru track exists but its file did not arrive (e.g. a subtitle-only 429): retryable
+    subs = sorted(tmp.glob(f"{vid}.*-orig.json3"))
+    if not subs:
+        if "429" in proc.stderr or "Unable to download" in proc.stderr:
+            # a track exists but its file did not arrive: retryable
             last = (proc.stderr.strip().splitlines() or [""])[-1]
-            return None, None, f"ru listed but not downloaded: {last}"
-        return meta, None, "no ru auto-captions"
+            return None, None, f"caption listed but not downloaded: {last}"
+        return meta, None, "no original auto-captions"
+    sub = subs[0]
+    meta["caption_track"] = sub.name.split(".")[-2]
     lines = parse_json3(json.loads(sub.read_text(encoding="utf-8")))
+    sub.unlink()
+    if verbatim_signals(" ".join(t for _, t in lines))["cyr_share"] >= 0.5:
+        return meta, lines, ""
+    # The original track is not Russian text (e.g. en-US-orig rendered the speech as
+    # English); fall back to the `ru` translation track, which YouTube throttles.
+    proc = subprocess.run(
+        ["yt-dlp", "--no-update", "--encoding", "utf-8", "--skip-download", "--no-simulate",
+         "--write-auto-subs", "--sub-langs", "ru", "--sub-format", "json3", "--sleep-subtitles", "2",
+         "-o", str(tmp / "%(id)s.%(ext)s"), f"https://www.youtube.com/watch?v={vid}"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    ru = tmp / f"{vid}.ru.json3"
+    if not ru.exists():
+        last = (proc.stderr.strip().splitlines() or [""])[-1]
+        return None, None, f"orig not Russian, ru translation not downloaded: {last}"
+    meta["caption_track"] = f"ru (translated from {meta['caption_track']})"
+    lines = parse_json3(json.loads(ru.read_text(encoding="utf-8")))
+    ru.unlink()
     return meta, lines, ""
 
 
@@ -140,7 +166,7 @@ def write_md(meta: dict, lines: list[tuple[int, str]], signals: dict) -> Path:
         f"date: {date}",
         f'title: "{title}"',
         f"duration_s: {meta['duration']}",
-        "source: youtube-auto-captions-ru",
+        f"source: youtube-auto-captions-orig ({meta.get('caption_track', '?')})",
         f"words: {signals['words']}",
         f"cyr_share: {signals['cyr_share']}",
         f"fillers_per_100: {signals['fillers_per_100']}",
@@ -156,6 +182,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--ids", default="")
+    ap.add_argument("--retry-deferred", action="store_true", help="retry only videos parked in data/ru_deferred.txt")
     ap.add_argument("--pause", type=float, default=40.0, help="seconds between videos (YouTube 429s below ~30)")
     args = ap.parse_args()
 
@@ -168,7 +195,14 @@ def main() -> int:
     ids = [v["id"] for v in videos]
     if args.ids:
         ids = [i for i in args.ids.split(",") if i]
-    pending = [i for i in ids if i not in done and i not in queued]
+    deferred = set()
+    if DEFERRED.exists() and not args.retry_deferred:
+        deferred = {l.split("\t")[0] for l in DEFERRED.read_text(encoding="utf-8").splitlines() if l}
+    pending = [i for i in ids if i not in done and i not in queued and i not in deferred]
+    if args.retry_deferred and DEFERRED.exists():
+        retry = [l.split("\t")[0] for l in DEFERRED.read_text(encoding="utf-8").splitlines() if l]
+        pending = [i for i in retry if i not in done and i not in queued]
+        DEFERRED.unlink()
     if args.limit:
         pending = pending[: args.limit]
 
@@ -181,6 +215,13 @@ def main() -> int:
                 meta, lines, err = fetch_one(vid, tmp)
                 if meta is not None:
                     break
+                if err.startswith("orig not Russian"):
+                    # only the throttled translation track would do: park it, keep going
+                    with DEFERRED.open("a", encoding="utf-8") as d:
+                        d.write(f"{vid}\t{err[:200]}\n")
+                    print(f"[{n}/{len(pending)}] {vid} DEFER {err[:120]}", flush=True)
+                    lines = None
+                    break
                 failed += 1
                 consecutive += 1
                 print(f"[{n}/{len(pending)}] {vid} FAIL {err}", flush=True)
@@ -192,6 +233,8 @@ def main() -> int:
                 print(f"  backoff {wait // 60} min, then retry {vid}", flush=True)
                 time.sleep(wait)
             consecutive = 0
+            if meta is None:
+                continue
             if not lines:
                 with QUEUE.open("a", encoding="utf-8") as q:
                     q.write(f"{vid}\t{err or 'empty captions'}\n")
