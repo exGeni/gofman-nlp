@@ -1,0 +1,4 @@
+pydantic>=2
+networkx>=3
+rapidfuzz>=3
+anthropic>=1

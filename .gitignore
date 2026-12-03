@@ -11,3 +11,10 @@ __pycache__/
 .venv/
 .ipynb_checkpoints/
 .env
+
+# Corpus data with names of real people stays local until the ethics stage
+data/
+reports/
+exports/
+*.sqlite
+docs/designs/*.local.md
