@@ -156,7 +156,7 @@ def cache_db() -> sqlite3.Connection:
 
 def _wsl(cmd: str) -> str:
     try:
-        r = subprocess.run(["wsl", "-d", "code", "--", "sh", "-lc", cmd], capture_output=True, text=True, timeout=60)
+        r = subprocess.run(["wsl", "-d", "code", "--exec", "sh", "-c", cmd], capture_output=True, text=True, timeout=60)
         return r.stdout.strip() if r.returncode == 0 else ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -173,7 +173,7 @@ def make_client() -> anthropic.Anthropic:
         key = _wsl('[ -f ~/.gbrain/env ] && . ~/.gbrain/env && printf %s "$ANTHROPIC_API_KEY"')
         if key:
             return anthropic.Anthropic(api_key=key)
-        token = _wsl("command -v ant >/dev/null && ant auth print-credentials --access-token")
+        token = _wsl("PATH=$PATH:/usr/local/bin command -v ant >/dev/null && ant auth print-credentials --access-token")
         if token:
             return anthropic.Anthropic(auth_token=token)
     else:
