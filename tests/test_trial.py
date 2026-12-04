@@ -118,14 +118,14 @@ def test_stopped_run_is_left_out_of_the_ballot(tmp_path, reports):
     trial = make_trial(tmp_path, stopped="9b4")
     assert tr.main(["report", "--trial", str(trial)]) == 0
     key = (reports / "finetune_trial_key.local.tsv").read_text(encoding="utf-8").splitlines()[1:]
-    assert len(key) == 20 and all(l.endswith("4b16") for l in key)
+    assert len(key) == 20 and all(l.endswith("\t4b16\t4b16-run") for l in key)
 
 
 def marks_for(reports, tuned_wins: dict, unusable: dict | None = None):
     key = [l.split("\t") for l in (reports / "finetune_trial_key.local.tsv").read_text(encoding="utf-8").splitlines()[1:]]
     pair_of = {}
     lines = ["qnum\tpair\tbest\tunusable"]
-    for q, p, a, b, tag in key:
+    for q, p, a, b, tag, *_ in key:
         pair_of[tag] = p
         tuned = "A" if a == "tuned" else "B"
         base = "B" if tuned == "A" else "A"
@@ -170,3 +170,34 @@ def test_c3_failure_makes_an_adapter_ineligible(tmp_path, reports, capsys):
     m = marks_for(reports, {"4b16": 18})
     tr.main(["score", "--marks", str(m), "--trial", str(trial)])
     assert "C3 failed -> does not work" in capsys.readouterr().out
+
+
+def test_score_reads_reply_lines_in_parts(tmp_path, reports, capsys):
+    trial = make_trial(tmp_path, tags=("4b16",))
+    assert tr.main(["report", "--trial", str(trial)]) == 0
+    key = [l.split("\t") for l in (reports / "finetune_trial_key.local.tsv").read_text(encoding="utf-8").splitlines()[1:]]
+    assert all(k[5] == "4b16-run" for k in key)
+    tuned = {int(k[0]): "A" if k[2] == "tuned" else "B" for k in key}
+    lines = [f"{q}.1 {tuned[q]}" if q <= 15 else f"{q}.1 0 x{tuned[q]}" for q in range(1, 21)]
+    lines[0] = lines[0].replace("A", "А").replace("B", "В")  # Cyrillic letters from a phone keyboard
+    m = reports / "reply.txt"
+    m.write_text("\n".join(lines[:10]) + "\n\n" + "\n".join(lines[10:]) + "\n" + lines[3] + "\n", encoding="utf-8")
+    assert tr.main(["score", "--marks", str(m), "--trial", str(trial)]) == 0
+    out = capsys.readouterr().out
+    assert "MARKS accepted: 1.1 " in out and "tuned wins 15/20, unusable tuned 5" in out
+    m.write_text("\n".join(lines[:10]) + "\n", encoding="utf-8")
+    assert tr.main(["score", "--marks", str(m), "--trial", str(trial)]) == 1
+    assert "missing marks for 10 pairs: 11.1, 12.1" in capsys.readouterr().err
+
+
+def test_score_refuses_when_a_key_run_is_gone_and_report_with_no_runs(tmp_path, reports, capsys):
+    trial = make_trial(tmp_path, tags=("4b16",))
+    tr.main(["report", "--trial", str(trial)])
+    m = marks_for(reports, {"4b16": 14})
+    (trial / "4b16-run" / "answers.jsonl").rename(trial / "4b16-run" / "answers.old")
+    assert tr.main(["score", "--marks", str(m), "--trial", str(trial)]) == 3
+    (reports / "finetune_trial_key.local.tsv").write_text("qnum\tpair\tA\tB\trun\trun_id\n", encoding="utf-8")
+    assert tr.main(["score", "--marks", str(m), "--trial", str(trial)]) == 3
+    trial2 = make_trial(tmp_path / "t2", tags=("4b16",), stopped="4b16")
+    assert tr.main(["report", "--trial", str(trial2)]) == 3
+    assert "оценивать нечего" in capsys.readouterr().err

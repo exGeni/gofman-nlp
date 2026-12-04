@@ -15,12 +15,15 @@
           hashes, and writes the blind read: reports/finetune_trial.local.md (per question one A/B pair
           per run: few-shot base vs tuned, order random with a fixed seed), the key
           reports/finetune_trial_key.local.tsv and a ballot reports/finetune_trial_ballot.local.tsv.
-  score   --marks <marks.tsv>: qnum<TAB>pair<TAB>best<TAB>unusable (best A, B or none; unusable empty or
-          letters joined by commas). Prints, per run: tuned wins of 20, unusable tuned answers, C3 status,
+  score   --marks <file>: the owner's chat reply lines `<q>.<pair> <A|B|0>` with optional `x<letters>` for
+          unusable answers (`3.2 A`, `3.2 0 xB`, `3.3 0 xAB`; Cyrillic А/В accepted), collected into one file,
+          or the ballot TSV qnum<TAB>pair<TAB>best<TAB>unusable. Scores exactly the runs named in the key
+          (run_id column) and refuses if one is gone. Prints the accepted marks back first, then, per run: tuned wins of 20, unusable tuned answers, C3 status,
           whether the adapter works (>= 14 wins, <= 3 unusable, C3 passed or inconclusive) and the chance
           that at least one of two adapters passes by luck.
 
-Exit: 0 ok, 1 inputs or answers do not match (or malformed marks), 3 refused (already frozen).
+Exit: 0 ok, 1 inputs or answers do not match (or malformed marks), 3 refused (already frozen; no usable run
+to report; empty key; a run of the key is gone).
 """
 from __future__ import annotations
 
@@ -195,6 +198,7 @@ def load_runs(trial: Path, inputs_sha: dict) -> list[dict]:
             continue
         s = json.loads(sp.read_text(encoding="utf-8"))
         s["dir"], s["answers"] = d, jl(ap)
+        s["run_id"] = d.name
         runs[s.get("tag", d.name)] = s
     out = []
     for tag, s in sorted(runs.items()):
@@ -226,8 +230,11 @@ def blind(a) -> int:
                   file=sys.stderr)
             return 1
         r["by_q"] = got
+    if not usable:
+        print("TRIAL_NOTHING_TO_SCORE: оценивать нечего, no completed run without stopped_early or nan_loss", file=sys.stderr)
+        return 3
     rnd = random.Random(SEED)
-    key, ballot = ["qnum\tpair\tA\tB\trun"], ["qnum\tpair\tbest\tunusable"]
+    key, ballot = ["qnum\tpair\tA\tB\trun\trun_id"], ["qnum\tpair\tbest\tunusable"]
     md = ["# Слепое сравнение: проба дообучения\n",
           "В каждой паре два ответа на один вопрос: один — модель без обучения (с примерами его речи в подсказке), "
           "другой — дообученная. Какой где — не сказано.\n",
@@ -240,7 +247,7 @@ def blind(a) -> int:
         for pi, r in enumerate(usable, 1):
             arms = ["base", "tuned"]
             rnd.shuffle(arms)
-            key.append(f"{q['qnum']}\t{pi}\t{arms[0]}\t{arms[1]}\t{r['tag']}")
+            key.append(f"{q['qnum']}\t{pi}\t{arms[0]}\t{arms[1]}\t{r['tag']}\t{r['run_id']}")
             ballot.append(f"{q['qnum']}\t{pi}\t\t")
             md.append(f"### Пара {q['qnum']}.{pi}\n")
             for letter, arm in zip("AB", arms):
@@ -258,25 +265,39 @@ def p_at_least(k: int, n: int = N_QUESTIONS) -> float:
     return sum(math.comb(n, i) for i in range(k, n + 1)) / 2 ** n
 
 
+MARK_RE = re.compile(r"^(\d+)\.(\d+)\s+([AB0АВ])(?:\s+[xх]([ABАВ]+))?$", re.I)
+CYR = str.maketrans("АВаb", "ABAB")
+
+
 def read_marks(path: Path, n_pairs: int) -> dict[tuple[int, int], tuple[str, set]]:
+    """Reply lines `3.2 A` / `3.2 0 xB` or ballot TSV rows; every pair once, none missing."""
     out = {}
     for ln, l in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not l.strip() or l.startswith("qnum"):
             continue
-        r = l.split("\t")
-        if len(r) < 3 or not r[0].isdigit() or not r[1].isdigit():
-            raise ValueError(f"line {ln}: expected qnum<TAB>pair<TAB>best<TAB>unusable")
-        best = r[2].strip()
-        unus = {x.strip() for x in (r[3] if len(r) > 3 else "").split(",") if x.strip()}
+        m = MARK_RE.match(l.strip())
+        if m:
+            best = {"0": "none"}.get(m.group(3), m.group(3).upper().translate(CYR))
+            unus = set((m.group(4) or "").upper().translate(CYR))
+            r = [m.group(1), m.group(2)]
+        else:
+            r = l.split("\t")
+            if len(r) < 3 or not r[0].isdigit() or not r[1].isdigit():
+                raise ValueError(f"line {ln}: expected `<q>.<pair> <A|B|0> [x<letters>]`, got {l.strip()[:40]!r}")
+            best = r[2].strip()
+            unus = {x.strip() for x in (r[3] if len(r) > 3 else "").split(",") if x.strip()}
         if best not in ("A", "B", "none") or not unus <= {"A", "B"}:
-            raise ValueError(f"line {ln}: best must be A, B or none; unusable empty or A,B")
+            raise ValueError(f"line {ln}: best must be A, B or 0; unusable letters A and/or B")
         k = (int(r[0]), int(r[1]))
-        if k in out:
-            raise ValueError(f"line {ln}: duplicate pair {k[0]}.{k[1]}")
+        if k in out and out[k] != (best, unus):
+            raise ValueError(f"line {ln}: conflicting marks for pair {k[0]}.{k[1]}")
+        if k[0] < 1 or k[0] > N_QUESTIONS or k[1] < 1 or k[1] > n_pairs:
+            raise ValueError(f"line {ln}: no pair {k[0]}.{k[1]} on the ballot")
         out[k] = (best, unus)
     missing = [(q, p) for q in range(1, N_QUESTIONS + 1) for p in range(1, n_pairs + 1) if (q, p) not in out]
     if missing:
-        raise ValueError(f"missing marks for {len(missing)} pairs, first {missing[0][0]}.{missing[0][1]}")
+        raise ValueError(f"missing marks for {len(missing)} pairs: "
+                         + ", ".join(f"{q}.{p}" for q, p in missing[:12]) + (" …" if len(missing) > 12 else ""))
     return out
 
 
@@ -290,14 +311,30 @@ def c3_status(run: dict) -> str:
 def score(a) -> int:
     key = [l.split("\t") for l in (REPORTS / "finetune_trial_key.local.tsv").read_text(encoding="utf-8")
            .splitlines()[1:] if l]
+    if not key:
+        print("TRIAL_NOTHING_TO_SCORE: оценивать нечего, the key is empty (run `report` first)", file=sys.stderr)
+        return 3
     pairs = sorted({int(k[1]) for k in key})
     try:
         marks = read_marks(Path(a.marks), len(pairs))
     except ValueError as e:
         print(f"MARKS_INVALID: {e}", file=sys.stderr)
         return 1
-    runs = {r["tag"]: r for r in load_runs(Path(a.trial), json.loads(
-        (Path(a.trial) / "inputs" / "inputs.json").read_text(encoding="utf-8"))["sha256"])}
+    trial = Path(a.trial)
+    sha = json.loads((trial / "inputs" / "inputs.json").read_text(encoding="utf-8"))["sha256"]
+    runs = {}
+    for rid, tag in sorted({(k[5] if len(k) > 5 else "", k[4]) for k in key}):
+        d = trial / rid if rid else None
+        if d is None or not (d / "summary.json").exists() or not (d / "answers.jsonl").exists():
+            print(f"TRIAL_RUN_GONE: run {rid or tag + ' (key without run_id)'} of the key is gone", file=sys.stderr)
+            return 3
+        s = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+        if s.get("inputs_sha256") != sha:
+            print(f"TRIAL_RUN_GONE: run {rid} used other inputs", file=sys.stderr)
+            return 3
+        runs[tag] = s
+    print("MARKS accepted: " + " ".join(f"{q}.{p} {'0' if b == 'none' else b}{' x' + ''.join(sorted(u)) if u else ''}"
+                                        for (q, p), (b, u) in sorted(marks.items())))
     res = defaultdict(Counter)
     for qnum, pair, la, lb, tag in ((int(k[0]), int(k[1]), k[2], k[3], k[4]) for k in key):
         best, unus = marks[(qnum, pair)]

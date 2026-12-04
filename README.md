@@ -9,7 +9,7 @@ Open-source NLP experiments on a public corpus: 200+ YouTube monologues by Igor 
 
 ## Plan
 
-The engineering plan (in Russian) is [docs/handoff.md](docs/handoff.md). The entity and relation types it lists are examples, not a fixed schema. The stages are tracked as [issues](https://github.com/exGeni/gofman-nlp/issues). How the transcripts and the fine-tune dataset are built, with the runbook, is [docs/dataset.md](docs/dataset.md).
+The engineering plan (in Russian) is [docs/handoff.md](docs/handoff.md). The entity and relation types it lists are examples, not a fixed schema. The stages are tracked as [issues](https://github.com/exGeni/gofman-nlp/issues). How the transcripts and the fine-tune dataset are built, with the runbook, is [docs/dataset.md](docs/dataset.md). To talk to the trial model privately in Colab, see [Поговорить с моделью](docs/dataset.md#поговорить-с-моделью).
 
 ## Budget
 

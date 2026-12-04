@@ -57,3 +57,21 @@
 - **Why:** they are excluded now as `orig_unverified`; the author's words in them are lost to the dataset.
 - **Context:** found by `fetch_audio.py --verify-orig` on 2026-12-04; ids are in data/audio_tracks.tsv (provenance not `verified`).
 - **Effort:** human S / CC S, Colab well under 1 unit. **Priority:** P2. **Depends on:** YouTube not rate-limiting the home address.
+
+## G1 — story pass over the graph (recurring episodes)
+- **What:** after the full graph, extract recurring episodes (the same story told in several videos) and link them to characters and dates.
+- **Why:** goal 1 asks for «цельные истории», not only recurring characters; the graph answers the second.
+- **Pros:** completes goal 1 and gives the video its strongest material.
+- **Cons:** a new extraction pass with its own judge.
+- **Context:** deferred by the CEO review of the graph plan v4 (2026-12-04); start from media page segments and same_as chains. The graph code lives in WSL ~/gofman/graph.
+- **Effort:** human L / CC M. **Priority:** P3 (optional). **Depends on:** full graph (plan v4 step 6).
+- **Owner, 2026-12-04:** goal 1 is answered by the recurring links; the graph is not meant to prove stories («свой ответ я получил»). Do this only if the video needs it.
+- **Owner, 2026-12-04, later:** the pass can be done any time from the finished graph and transcripts; or the fine-tuned model can keep the graph at hand and tell the stories itself. Note: fine-tuning does not put the graph into the weights; give the model the graph as a read-only tool (gbrain serve, graph-query with quotes) — the 5.5 twin path. Graph done: WSL /home/dev/gofman/graph-brain-all, README in ~/gofman/graph.
+
+## Chat — vector search in the Colab brain
+- **What:** decide whether the embedding key may go to the Colab VM so the chat's brain uses vector search, not keywords only.
+- **Why:** keyword search misses nicknames and some follow-ups (pre-check 2026-12-04: 5 of 6 answerable messages hit) and cannot tell an unanswerable question from an answerable one.
+- **Pros:** better recall, a score that may separate "nothing relevant".
+- **Cons:** a credential in a VM; paid embedding calls per message.
+- **Context:** plan revision 5, "Not in this revision"; decide after the first chat with the owner.
+- **Depends on / blocked by:** the first real chat session.
