@@ -9,7 +9,7 @@ Open-source NLP experiments on a public corpus: 200+ YouTube monologues by Igor 
 
 ## Plan
 
-The engineering plan (in Russian) is [docs/handoff.md](docs/handoff.md). The entity and relation types it lists are examples, not a fixed schema. The stages are tracked as [issues](https://github.com/exGeni/gofman-nlp/issues).
+The engineering plan (in Russian) is [docs/handoff.md](docs/handoff.md). The entity and relation types it lists are examples, not a fixed schema. The stages are tracked as [issues](https://github.com/exGeni/gofman-nlp/issues). How the transcripts and the fine-tune dataset are built, with the runbook, is [docs/dataset.md](docs/dataset.md).
 
 ## Budget
 
@@ -17,7 +17,7 @@ Minimal: free GPU notebooks for transcription and fine-tuning, cheap or free LLM
 
 ## Status
 
-Setting up. No code yet.
+Stage 1: transcripts of every video and dataset v1 are built; a trial fine-tune decides the model.
 
 ## License
 

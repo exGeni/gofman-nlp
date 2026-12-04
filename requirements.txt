@@ -2,3 +2,7 @@ pydantic>=2
 networkx>=3
 rapidfuzz>=3
 anthropic>=1
+yt-dlp>=2026.11
+natasha>=1.6
+setuptools<81  # pymorphy2 (natasha) imports pkg_resources
+wordfreq>=3
