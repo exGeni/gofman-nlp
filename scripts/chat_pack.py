@@ -12,13 +12,14 @@
    and pattern name, never by the matched bytes.
 4. ids.json: media page slug (without trailing - or _) -> exact video_id from the page's frontmatter; every id
    must be in data/listing.tsv and no two slugs may collide.
-5. --out gets: the archive, ids.json, chat_config.json, adapter-4b.tar, adapter-9b.tar, chat_colab.py.
+5. --out gets: the archive, ids.json, words.json.gz (his transcript lines by video), chat_config.json, adapter-4b.tar, adapter-9b.tar, chat_colab.py.
    Copy that folder to Google Drive "My Drive/gofman-chat/" from Windows (docs/dataset.md, "Поговорить с моделью").
 Exit 0 packed, 1 failed, 3 refused (secret hit, busy brain with no usable archive, bad id map).
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -95,6 +96,29 @@ def build_ids(media_dir: Path, listing: Path) -> dict[str, str]:
             raise Refused(f"slug collision: {key}")
         ids[key] = vid
     return ids
+
+
+LINE_RE = re.compile(r"^\[(\d+):(\d{2}):(\d{2})\] (.+)$", re.M)
+
+
+def build_words(*dirs: Path) -> dict[str, list[list]]:
+    """video_id -> [[second, line], ...] from transcript .md files; the first directory wins for a video
+    (original captions before ASR)."""
+    out: dict[str, list[list]] = {}
+    for d in dirs:
+        for f in sorted(d.glob("*.md")):
+            fm = frontmatter(f.read_text(encoding="utf-8"))
+            vid = fm.get("video_id")
+            if vid and vid not in out:
+                out[vid] = [[int(h) * 3600 + int(m) * 60 + int(x), t.strip()]
+                            for h, m, x, t in LINE_RE.findall(f.read_text(encoding="utf-8"))]
+    return out
+
+
+def write_words(path: Path) -> int:
+    words = build_words(ROOT / "data" / "transcripts", ROOT / "data" / "transcripts_asr")
+    path.write_bytes(gzip.compress(json.dumps(words, ensure_ascii=False).encode("utf-8")))
+    return len(words)
 
 
 def sha256(p: Path) -> str:
@@ -191,6 +215,7 @@ def main(argv=None) -> int:
             models[tag] = {"base": m["base"], "load_4bit": m["load_4bit"], "adapter_tar": f"adapter-{tag}.tar",
                            "run_id": m["run"], "pairs": s.get("pairs")}
         shutil.copyfile(ROOT / "scripts" / "chat_colab.py", a.out / "chat_colab.py")
+        n_words = write_words(a.out / "words.json.gz")
         (a.out / "ids.json").write_text(json.dumps(ids, ensure_ascii=False, indent=0), encoding="utf-8")
         cats = {d.name: len(list(d.rglob("*.md"))) for d in export.iterdir() if d.is_dir()}
         cfg = {"snapshot_utc": datetime.strptime(meta["utc"], "%Y%m%dT%H%M%SZ").strftime("%Y-%m-%d %H:%M UTC"),
@@ -205,7 +230,7 @@ def main(argv=None) -> int:
         print(f"CHAT_REFUSED: {e}", file=sys.stderr)
         return 3
     print(f"PACK ok: {a.out} · archive {arc.name} · pages {sum(cats.values())} · ids {len(ids)} · "
-          f"restore {restore_s} s · default {a.default_model}, brain {'off' if a.brain_off else 'on'}")
+          f"restore {restore_s} s · transcripts {n_words} · default {a.default_model}, brain {'off' if a.brain_off else 'on'}")
     return 0
 
 

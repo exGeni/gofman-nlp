@@ -146,8 +146,8 @@ def test_fit_drops_old_turns_then_block_lines_and_keeps_current():
     hist = [{"role": r, "content": "а " * 100} for _ in range(8) for r in ("user", "assistant")]
     ents = cc.block_entries([cc.parse_page("people/ivan-testov", PERSON, IDS),
                              cc.parse_page("places/ulitsa-primernaya", PLACE, IDS)])
-    msgs, used = cc.fit_messages(hist, "вопрос", ents, words, ctx=450, new_tokens=400, turns=6)
-    assert msgs[-1] == {"role": "user", "content": "вопрос"} and words(msgs) + 400 <= 450
+    msgs, used = cc.fit_messages(hist, "вопрос", ents, words, ctx=480, new_tokens=400, turns=6)
+    assert msgs[-1] == {"role": "user", "content": "вопрос"} and words(msgs) + 400 <= 480
     assert all(m["role"] != "user" or m["content"] == "вопрос" for m in msgs)  # history went first
     assert used and cc.pages_in(used)[0] == "people/ivan-testov" and len(used) < len(ents)
     assert all(not l.endswith(":") for _, l in used[-1:])  # no dangling title line
@@ -298,3 +298,31 @@ def test_brain_flag_overrides_config_default():
     assert cc.brain_at_start(None, {"brain_default": True}) is True
     assert cc.brain_at_start("off", {"brain_default": True}) is False
     assert cc.brain_at_start("on", {}) is True
+
+
+def test_quote_at_takes_his_words_around_the_moment():
+    lines = [[50, "раньше"], [58, "[музыка]"], [60, "я тогда"], [90, "приехал домой"], [200, "потом"]]
+    assert cc.quote_at(lines, 60) == "я тогда приехал домой"
+    assert cc.quote_at(None, 60) == ""
+    assert cc.quote_at([[60, "раз два три"]], 60, max_words=2) == "раз два…"
+
+
+def test_block_prefers_his_words_over_the_note():
+    words = {"vid1": [[61, "я там был"]]}
+    page = "---\ntype: person\ntitle: Тестик\n---\n\n## Что говорит автор\n\n" \
+           "- [[media/youtube/20100101-a-a]] [0:01:01]: автор там был\n" \
+           "- [[media/youtube/20100102-b-b]] [0:00:05]: автор не был\n"
+    p = cc.parse_page("people/t", page, {"media/youtube/20100101-a-a": "vid1"}, words=words)
+    block = cc.render_block(cc.block_entries([p]))
+    assert block.startswith("Ты — автор этого канала")
+    assert "- «я там был» (запись 2010-01-01, 0:01:01)" in block
+    assert "- заметка: автор не был" in block
+
+
+def test_build_words_first_directory_wins(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(), b.mkdir()
+    (a / "x.md").write_text("---\nvideo_id: V1\n---\n\n[0:01:02] слово\n", encoding="utf-8")
+    (b / "x.md").write_text("---\nvideo_id: V1\n---\n\n[0:00:01] другое\n", encoding="utf-8")
+    (b / "y.md").write_text("---\nvideo_id: V2\n---\n\n[1:00:00] ещё\n", encoding="utf-8")
+    assert cp.build_words(a, b) == {"V1": [[62, "слово"]], "V2": [[3600, "ещё"]]}

@@ -27,6 +27,7 @@ gofman-chat/logs/chat-<utc>.jsonl on Drive with synthetic: true.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import re
@@ -54,8 +55,9 @@ NOTE_PAGES = "страницы, переданные модели (не цита
 STATUS_BRAIN = "ищу в мозге…"
 STATUS_WRITE = "пишу ответ…"
 MODEL_ERROR = "ошибка модели, ответ прерван"
-BLOCK_INTRO = ("Ниже то, что ты сам раньше рассказывал в своих записях. Используй это, если подходит к вопросу, "
-               "и не выдумывай того, чего здесь нет.")
+BLOCK_INTRO = ("Ты — автор этого канала и говоришь от первого лица. Ниже твои собственные слова из твоих прошлых "
+               "записей (в кавычках) и заметки о них; где в заметках сказано «автор», это ты сам. Используй это, "
+               "если подходит к вопросу, отвечай от «я» своими словами и не выдумывай того, чего здесь нет.")
 TEMPERATURE, TOP_P, TOP_K = 0.7, 0.8, 20
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 ROLE_RE = re.compile(r"(?:^|\n)\s*(?:<\|im_start\|>)?(?:assistant|user)\s*(?:\n|$)")
@@ -122,6 +124,7 @@ class Moment:
     ts: str
     text: str
     link: str | None
+    quote: str = ""
 
 
 @dataclass
@@ -142,7 +145,13 @@ def media_date(slug: str) -> str:
     return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else ""
 
 
-def parse_page(slug: str, text: str, ids: dict[str, str], max_moments: int = 8) -> Page:
+def quote_at(lines: list | None, sec: int, before: int = 5, after: int = 45, max_words: int = 60) -> str:
+    """His own words from the transcript around a moment: lines starting in [sec-before, sec+after]."""
+    words = " ".join(t for s, t in (lines or []) if sec - before <= s <= sec + after and not t.startswith("[")).split()
+    return " ".join(words[:max_words]) + ("…" if len(words) > max_words else "")
+
+
+def parse_page(slug: str, text: str, ids: dict[str, str], max_moments: int = 8, words: dict | None = None) -> Page:
     fm = frontmatter(text)
     page = Page(slug=slug, title=fm.get("title") or slug.rsplit("/", 1)[-1], kind=fm.get("type", ""))
     if slug.startswith("media/"):
@@ -154,7 +163,8 @@ def parse_page(slug: str, text: str, ids: dict[str, str], max_moments: int = 8) 
     for media, ts, line in MOMENT_RE.findall(section(text, "Что говорит автор")):
         line = line.removesuffix("(stale)").strip()
         vid = ids.get(norm_slug(media))
-        page.moments.append(Moment(media, ts, line, youtu(vid, seconds(ts)) if vid else None))
+        q = quote_at((words or {}).get(vid), seconds(ts)) if vid else ""
+        page.moments.append(Moment(media, ts, line, youtu(vid, seconds(ts)) if vid else None, q))
         if len(page.moments) >= max_moments:
             break
     return page
@@ -167,7 +177,8 @@ def block_entries(pages: list[Page], max_words: int = 600) -> list[tuple[str, st
     out: list[tuple[str, str]] = []
     words = len(BLOCK_INTRO.split())
     for p in pages:
-        lines = [f"- {m.text} (запись {media_date(m.media)}, {m.ts})" for m in p.moments if m.text]
+        lines = [f"- «{m.quote}» (запись {media_date(m.media)}, {m.ts})" if m.quote else
+                 f"- заметка: {m.text} (запись {media_date(m.media)}, {m.ts})" for m in p.moments if m.text]
         if p.summary:
             lines.append("- " + " ".join(p.summary.split()[:80]))
         head = f"{p.title}:"
@@ -224,8 +235,8 @@ class Recall:
 
 class Brain:
     def __init__(self, cmd: list[str], env: dict | None, ids: dict[str, str], budget_s: float = 20.0,
-                 n_pages: int = 2, search_cmd: str = "search", clock=time.monotonic):
-        self.cmd, self.env, self.ids = cmd, env, ids
+                 n_pages: int = 2, search_cmd: str = "search", clock=time.monotonic, words: dict | None = None):
+        self.cmd, self.env, self.ids, self.words = cmd, env, ids, words
         self.budget_s, self.n_pages, self.search_cmd, self.clock = budget_s, n_pages, search_cmd, clock
 
     def _run(self, args: list[str], timeout: float) -> tuple[bool, str, str]:
@@ -265,7 +276,7 @@ class Brain:
         pages, logs = [], []
         for s, (ok, out, err) in got:
             if ok:
-                p = parse_page(s, strip_notices(out), self.ids)
+                p = parse_page(s, strip_notices(out), self.ids, words=self.words)
                 if p.moments and (p.summary or any(m.text for m in p.moments)):
                     pages.append(p)
             else:
@@ -566,10 +577,14 @@ def main(argv=None) -> int:
     th.join()
     err = brain_err[0] if brain_err else "установка мозга не завершилась"
     ids = json.loads((a.drive / "ids.json").read_text(encoding="utf-8"))
+    wf = a.drive / cfg.get("words_name", "words.json.gz")
+    words = json.loads(gzip.decompress(wf.read_bytes()).decode("utf-8")) if wf.exists() else None
+    print(f"  его слова из расшифровок: {len(words) if words else 'нет файла, в мозг идут заметки'}"
+          + (" роликов" if words else ""), flush=True)
     env = {"HOME": "/root", "PATH": f"{BUN_BIN}:/usr/bin:/bin", "GBRAIN_HOME": str(BRAIN_HOME),
            "GBRAIN_FTS_LANGUAGE": "russian"}
     brain = None if err else Brain([str(BUN_BIN / "gbrain")], env, ids, lim.get("brain_s", 20),
-                                   search_cmd=cfg.get("brain_cmd", "search"))
+                                   search_cmd=cfg.get("brain_cmd", "search"), words=words)
     print("[4/5] проверка: один запрос в мозг и один пробный ответ…", flush=True)
     if brain is not None:
         r = brain.lookup(cfg["warmup_query"])
