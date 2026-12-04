@@ -292,3 +292,9 @@ def test_selftest_runs_each_conversation_off_then_on(tmp_path, fake_brain, capsy
 def test_clean_cuts_a_leaked_next_turn():
     assert cc.clean("<think>\n\n</think>Ну, было.\nassistant\nЕщё раз.") == "Ну, было."
     assert cc.clean("Ответ про ассистента и user-интерфейс.") == "Ответ про ассистента и user-интерфейс."
+
+
+def test_brain_flag_overrides_config_default():
+    assert cc.brain_at_start(None, {"brain_default": True}) is True
+    assert cc.brain_at_start("off", {"brain_default": True}) is False
+    assert cc.brain_at_start("on", {}) is True

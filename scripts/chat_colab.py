@@ -521,6 +521,10 @@ def selftest(path: Path, model, brain: Brain | None, cfg: dict, tag: str, out: P
     return 0
 
 
+def brain_at_start(flag: str | None, cfg: dict) -> bool:
+    return cfg.get("brain_default", False) if flag is None else flag == "on"
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", choices=["4b", "9b"], default=None)
@@ -528,6 +532,8 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--no-release", action="store_true", help="do not unassign the VM at the end")
     ap.add_argument("--selftest", type=Path, help="no UI: run these conversations with the brain off and on")
+    ap.add_argument("--brain", choices=["on", "off"], default=None,
+                    help="brain switch state at start (the config's brain_default otherwise); it can be flipped in the chat")
     a = ap.parse_args(argv)
     cfg = json.loads((a.drive / "chat_config.json").read_text(encoding="utf-8"))
     tag = a.model or cfg.get("default_model", "9b")
@@ -583,7 +589,7 @@ def main(argv=None) -> int:
               + " · ответы сгенерированы, не слова автора")
     log.write({"event": "start", "model": tag, "base": m["base"], "snapshot": cfg["snapshot_utc"],
                "brain": err or "ok", "load_s": round(time.monotonic() - t_start)})
-    demo = build_ui(chat, header, cfg.get("brain_default", False), brain is not None)
+    demo = build_ui(chat, header, brain_at_start(a.brain, cfg), brain is not None)
     demo.queue(default_concurrency_limit=1)
     demo.launch(server_name="0.0.0.0", server_port=a.port, share=False, prevent_thread_lock=True, inline=False,
                 quiet=True)
