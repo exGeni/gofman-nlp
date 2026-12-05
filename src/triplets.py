@@ -326,11 +326,19 @@ def process_video(path: Path, con: sqlite3.Connection, client) -> dict:
     return result
 
 
+def set_dirs(transcripts: Path, out: Path) -> None:
+    global TRANSCRIPTS, OUT
+    TRANSCRIPTS, OUT = transcripts, out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ids", required=True)
     ap.add_argument("--max-usd", type=float, default=12.0)
+    ap.add_argument("--transcripts", type=Path, default=TRANSCRIPTS, help="folder with <date>_<id>.md transcripts")
+    ap.add_argument("--out", type=Path, default=OUT, help="folder for <id>.json results")
     args = ap.parse_args()
+    set_dirs(args.transcripts, args.out)
     OUT.mkdir(parents=True, exist_ok=True)
     con = cache_db()
     client = make_client()
