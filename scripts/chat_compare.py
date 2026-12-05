@@ -36,7 +36,7 @@ def report(recs: list[dict], seed: int = 7) -> tuple[str, dict]:
     for v in variants:
         rs = [r for r in recs if r["variant"] == v]
         w = [r.get("answer_words", len((r.get("answer") or "").split())) for r in rs]
-        e = [r.get("edges_used", 0) for r in rs]
+        e = [r["edges_used"] for r in rs if r.get("edges_used") is not None] or [0]
         out.append(f"| {v} | {len(rs)} | {statistics.median(w):.0f} | {max(w)} | {statistics.median(e):.0f} |")
     for k in sorted(by):
         row = by[k]
