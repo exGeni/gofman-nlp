@@ -33,7 +33,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
-from chat_colab import frontmatter, norm_slug  # noqa: E402
+from chat_colab import AUTHOR_SLUG, frontmatter, norm_slug  # noqa: E402
 
 HOME = Path(os.environ.get("HOME", "/home/dev"))
 GB = HOME / "gofman" / "graph" / "gb"
@@ -112,6 +112,16 @@ def build_words(*dirs: Path) -> dict[str, list[list]]:
             if vid and vid not in out:
                 out[vid] = [[int(h) * 3600 + int(m) * 60 + int(x), t.strip()]
                             for h, m, x, t in LINE_RE.findall(f.read_text(encoding="utf-8"))]
+    return out
+
+
+def build_titles(export: Path) -> dict[str, str]:
+    """Full page slug (category/name) -> title, for the chat's graph-edge lines."""
+    out = {}
+    for f in export.rglob("*.md"):
+        t = frontmatter(f.read_text(encoding="utf-8")).get("title")
+        if t:
+            out[f.relative_to(export).with_suffix("").as_posix()] = t
     return out
 
 
@@ -216,13 +226,16 @@ def main(argv=None) -> int:
                            "run_id": m["run"], "pairs": s.get("pairs")}
         shutil.copyfile(ROOT / "scripts" / "chat_colab.py", a.out / "chat_colab.py")
         n_words = write_words(a.out / "words.json.gz")
+        titles = build_titles(export)
+        (a.out / "titles.json").write_text(json.dumps(titles, ensure_ascii=False), encoding="utf-8")
         (a.out / "ids.json").write_text(json.dumps(ids, ensure_ascii=False, indent=0), encoding="utf-8")
         cats = {d.name: len(list(d.rglob("*.md"))) for d in export.iterdir() if d.is_dir()}
         cfg = {"snapshot_utc": datetime.strptime(meta["utc"], "%Y%m%dT%H%M%SZ").strftime("%Y-%m-%d %H:%M UTC"),
                "archive_name": arc.name, "archive_sha256": meta["sha256"], "gbrain_version": meta["gbrain_version"],
                "gbrain_ref": GBRAIN_REF, "bun_version": BUN_VERSION, "unsloth_version": UNSLOTH_VERSION,
                "brain_identity": {"made_by": meta["made_by"], "brain_home": meta.get("brain_home"), "pages": cats},
-               "brain_cmd": "search", "brain_default": not a.brain_off, "warmup_query": warm,
+               "brain_cmd": "search", "brain_default": not a.brain_off,
+               "author_slug": AUTHOR_SLUG, "chat_preset": "C", "warmup_query": warm,
                "latency_s_wsl": {"search": [3.6, 6.4], "get": 2.9, "restore": restore_s},
                "default_model": a.default_model, "models": models, "limits": LIMITS}
         (a.out / "chat_config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")

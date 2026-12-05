@@ -39,7 +39,7 @@ import tarfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -58,6 +58,16 @@ MODEL_ERROR = "ошибка модели, ответ прерван"
 BLOCK_INTRO = ("Ты — автор этого канала и говоришь от первого лица. Ниже твои собственные слова из твоих прошлых "
                "записей (в кавычках) и заметки о них; где в заметках сказано «автор», это ты сам. Используй это, "
                "если подходит к вопросу, отвечай от «я» своими словами и не выдумывай того, чего здесь нет.")
+DEFAULT_PROMPT = ("Ты — автор этого канала и говоришь от первого лица, как в своих видео. Отвечай развёрнуто и "
+                  "живо, как в долгом монологе: рассказывай истории, детали, имена, места и даты, делай отступления "
+                  "и возвращайся к ним, несколько абзацев. Опирайся на то, что знаешь из своих записей, и не "
+                  "выдумывай того, чего там нет.")
+AUTHOR_SLUG = "people/avtor-kanala"
+REL_RU = {"parent_of": "родитель для", "grandparent_of": "дед или бабушка для", "sibling_of": "брат или сестра",
+          "cousin_of": "двоюродный брат или сестра", "spouse_of": "супруг или супруга", "relative_of": "родственник",
+          "same_as": "то же лицо, что", "knows": "знаком с", "friend_of": "друг", "classmate_of": "одноклассник",
+          "teacher_of": "учитель для", "colleague_of": "коллега", "neighbor_of": "сосед", "lived_in": "жил в",
+          "located_in": "находится в", "works_at": "работал в", "comes_from": "родом из"}
 TEMPERATURE, TOP_P, TOP_K = 0.7, 0.8, 20
 THINK_RE = re.compile(r"<think>.*?</think>", re.S)
 ROLE_RE = re.compile(r"(?:^|\n)\s*(?:<\|im_start\|>)?(?:assistant|user)\s*(?:\n|$)")
@@ -134,6 +144,7 @@ class Page:
     kind: str
     moments: list[Moment] = field(default_factory=list)
     summary: str = ""
+    edge_lines: list[str] = field(default_factory=list)
 
     @property
     def link(self) -> str | None:
@@ -170,6 +181,76 @@ def parse_page(slug: str, text: str, ids: dict[str, str], max_moments: int = 8, 
     return page
 
 
+# ---------- graph edges (gbrain links / backlinks) ----------
+
+@dataclass(frozen=True)
+class Edge:
+    src: str
+    dst: str
+    rel: str
+    vid: str
+    ts: str
+    stance: str
+    quote: str
+
+
+def parse_edges(out: str) -> list[Edge]:
+    """The JSON array of `gbrain links|backlinks`, with notice lines possibly before and after it."""
+    lines = out.splitlines()
+    starts = [k for k, l in enumerate(lines) if l.strip() in ("[", "[]") or l.startswith("[{")]
+    ends = [k for k, l in enumerate(lines) if l.strip() in ("]", "[]") or l.rstrip().endswith("}]")]
+    if not starts or not ends or ends[-1] < starts[0]:
+        return []
+    try:
+        data = json.loads("\n".join(lines[starts[0]:ends[-1] + 1]))
+    except ValueError:
+        return []
+    edges: list[Edge] = []
+    for r in data if isinstance(data, list) else []:
+        if not isinstance(r, dict):
+            continue
+        src, dst, ctx = r.get("from_slug"), r.get("to_slug"), r.get("context")
+        if not (isinstance(src, str) and isinstance(dst, str) and isinstance(ctx, str)):
+            continue
+        parts = ctx.split(" | ", 2)
+        m = re.match(r"yt:(\S+)\s+t=(\d{1,2}(?::\d{2}){1,2})", parts[0].strip())
+        if not m:
+            continue
+        stance = parts[1].strip() if len(parts) > 1 else ""
+        quote = parts[2].strip().strip("«»").strip() if len(parts) > 2 else ""
+        edges.append(Edge(src, dst, str(r.get("link_type") or ""), m.group(1), m.group(2), stance, quote))
+    return edges
+
+
+def pick_edges(edges: list[Edge], author: str = AUTHOR_SLUG, k: int = 3) -> list[Edge]:
+    """Distinct edges, those not touching the author's own page first."""
+    seen, out = set(), []
+    for e in edges:
+        key = (e.src, e.dst, e.rel, e.vid, e.ts)
+        if key not in seen:
+            seen.add(key)
+            out.append(e)
+    out.sort(key=lambda e: author in (e.src, e.dst))  # stable: keeps gbrain's order otherwise
+    windows, fresh, again = set(), [], []
+    for e in out:  # edges from the same stretch of a video would repeat one transcript window: those go last
+        w = (e.vid, seconds(e.ts) // 60)
+        (again if w in windows else fresh).append(e)
+        windows.add(w)
+    return (fresh + again)[:k]
+
+
+def edge_line(e: Edge, titles: dict[str, str], words: dict | None, vid_slug: dict[str, str],
+              author: str = AUTHOR_SLUG) -> str:
+    def name(s: str) -> str:
+        return "я" if s == author else titles.get(s) or s.rsplit("/", 1)[-1]
+    q = quote_at((words or {}).get(e.vid), seconds(e.ts))
+    said = f"«{q}»" if q else (f"по записи графа: «{e.quote}»" if e.quote else "")
+    date = media_date(vid_slug.get(e.vid, ""))
+    where = f"запись {date}, {e.ts}" if date else e.ts
+    rel = REL_RU.get(e.rel, e.rel.replace("_", " "))
+    return f"- {name(e.src)} — {rel} — {name(e.dst)}" + (f": {said}" if said else "") + f" ({where})"
+
+
 # ---------- the block for the prompt ----------
 
 def block_entries(pages: list[Page], max_words: int = 600) -> list[tuple[str, str]]:
@@ -177,8 +258,9 @@ def block_entries(pages: list[Page], max_words: int = 600) -> list[tuple[str, st
     out: list[tuple[str, str]] = []
     words = len(BLOCK_INTRO.split())
     for p in pages:
-        lines = [f"- «{m.quote}» (запись {media_date(m.media)}, {m.ts})" if m.quote else
-                 f"- заметка: {m.text} (запись {media_date(m.media)}, {m.ts})" for m in p.moments if m.text]
+        ml = [f"- «{m.quote}» (запись {media_date(m.media)}, {m.ts})" if m.quote else
+              f"- заметка: {m.text} (запись {media_date(m.media)}, {m.ts})" for m in p.moments if m.text]
+        lines = ml[:3] + p.edge_lines + ml[3:]
         if p.summary:
             lines.append("- " + " ".join(p.summary.split()[:80]))
         head = f"{p.title}:"
@@ -205,14 +287,15 @@ def pages_in(entries: list[tuple[str, str]]) -> list[str]:
 
 
 def fit_messages(history: list[dict], user: str, entries: list[tuple[str, str]], count_tokens, ctx: int = 4096,
-                 new_tokens: int = 400, turns: int = 6):
+                 new_tokens: int = 400, turns: int = 6, prompt: str = ""):
     """Messages for this turn and the block entries that went in. Drops the oldest turns first, then block lines
     from the end; the current message always stays."""
     hist = list(history[-2 * turns:])
     ents = list(entries)
 
     def build():
-        sys_msg = [{"role": "system", "content": render_block(ents)}] if ents else []
+        system = "\n\n".join(x for x in (prompt, render_block(ents)) if x)
+        sys_msg = [{"role": "system", "content": system}] if system else []
         return sys_msg + hist + [{"role": "user", "content": user}]
     while count_tokens(build()) + new_tokens > ctx and hist:
         hist = hist[2:]
@@ -235,8 +318,11 @@ class Recall:
 
 class Brain:
     def __init__(self, cmd: list[str], env: dict | None, ids: dict[str, str], budget_s: float = 20.0,
-                 n_pages: int = 2, search_cmd: str = "search", clock=time.monotonic, words: dict | None = None):
+                 n_pages: int = 2, search_cmd: str = "search", clock=time.monotonic, words: dict | None = None,
+                 titles: dict[str, str] | None = None, author: str = AUTHOR_SLUG):
         self.cmd, self.env, self.ids, self.words = cmd, env, ids, words
+        self.titles, self.author = titles or {}, author
+        self.vid_slug = {v: k for k, v in ids.items()}
         self.budget_s, self.n_pages, self.search_cmd, self.clock = budget_s, n_pages, search_cmd, clock
 
     def _run(self, args: list[str], timeout: float) -> tuple[bool, str, str]:
@@ -259,7 +345,7 @@ class Brain:
             return False, "", f"timeout after {timeout:.1f} s: {' '.join(args[:1])}"
         return p.returncode == 0, out, err
 
-    def lookup(self, query: str) -> Recall:
+    def lookup(self, query: str, n_pages: int | None = None, graph: bool = False) -> Recall:
         t0 = self.clock()
 
         def left() -> float:
@@ -270,17 +356,30 @@ class Brain:
         slugs = parse_hits(out)
         if not slugs:
             return Recall("empty", seconds=self.clock() - t0)
-        pick = [s for s in slugs if not s.startswith("media/")][:self.n_pages] or slugs[:1]
+        pick = [s for s in slugs if not s.startswith("media/")][:n_pages or self.n_pages] or slugs[:1]
         with ThreadPoolExecutor(len(pick)) as ex:
             got = list(ex.map(lambda s: (s, self._run(["get", s], left())), pick))
-        pages, logs = [], []
+        parsed, logs = [], []
         for s, (ok, out, err) in got:
             if ok:
-                p = parse_page(s, strip_notices(out), self.ids, words=self.words)
-                if p.moments and (p.summary or any(m.text for m in p.moments)):
-                    pages.append(p)
+                parsed.append(parse_page(s, strip_notices(out), self.ids, words=self.words))
             else:
                 logs.append(err[-300:])
+        persons = [p for p in parsed if p.slug.startswith("people/")][:3] if graph and left() >= 4 else []
+        jobs = [(p, c) for p in persons for c in ("links", "backlinks")]
+        if jobs:
+            with ThreadPoolExecutor(len(jobs)) as ex:
+                res = list(ex.map(lambda j: (j[0], self._run([j[1], j[0].slug], left() - 1)), jobs))
+            found: dict[str, list[Edge]] = {}
+            for p, (ok, out, err) in res:
+                if ok:
+                    found.setdefault(p.slug, []).extend(parse_edges(out))
+                else:
+                    logs.append(err[-300:])
+            for p in persons:
+                p.edge_lines = [edge_line(e, self.titles, self.words, self.vid_slug, self.author)
+                                for e in pick_edges(found.get(p.slug, []), self.author)]
+        pages = [p for p in parsed if p.edge_lines or (p.moments and (p.summary or any(m.text for m in p.moments)))]
         dt = self.clock() - t0
         if pages:
             return Recall("ok", pages, dt, "\n".join(logs))
@@ -351,6 +450,37 @@ class Log:
             os.fsync(f.fileno())
 
 
+# ---------- presets compared in chat v2 (the A/B/C/D run) ----------
+
+@dataclass(frozen=True)
+class Preset:
+    name: str
+    prompt: str = ""
+    pages: int = 2
+    block_words: int = 600
+    ctx: int = 4096
+    new_tokens: int = 400
+    time_s: float = 180.0
+    graph: bool = False
+    turns: int = 6
+
+
+PRESETS = {"A": Preset("A")}  # A: the chat as of 2026-12-04
+PRESETS["B"] = Preset("B", DEFAULT_PROMPT, pages=4, block_words=1000, ctx=8192, new_tokens=1000, time_s=300.0, turns=3)
+PRESETS["C"] = replace(PRESETS["B"], name="C", graph=True)
+PRESETS["D"] = replace(PRESETS["C"], name="D")  # C's settings, run with the long-form adapter
+LONG_TOKENS, LONG_S, LONG_MARK = 3000, 600.0, "!long "
+
+
+def preset_from(cfg: dict) -> Preset:
+    """The chat's preset: cfg["chat_preset"] if named, else one built from cfg["limits"] (older packs)."""
+    if cfg.get("chat_preset") in PRESETS:
+        return PRESETS[cfg["chat_preset"]]
+    lim = cfg.get("limits", {})
+    return Preset("limits", "", 2, lim.get("block_words", 600), lim.get("ctx", 4096), lim.get("new_tokens", 400),
+                  180.0, False, lim.get("turns", 6))
+
+
 # ---------- one chat turn (UI-free, tested with fakes) ----------
 
 class Chat:
@@ -362,25 +492,29 @@ class Chat:
         self.notices: list[str] = []
         self.lock = threading.Lock()
 
-    def turn(self, user: str, brain_on: bool):
+    def turn(self, user: str, brain_on: bool, preset: Preset | None = None, new_tokens: int | None = None,
+             meta: dict | None = None):
         """Yields the assistant text to show so far; the last yield carries the note."""
         self.session.touch()
-        lim = self.cfg.get("limits", {})
+        ps = preset or preset_from(self.cfg)
+        nt = new_tokens or ps.new_tokens
+        time_s = LONG_S if nt > ps.new_tokens else ps.time_s
         prev = next((m["content"] for m in reversed(self.history) if m["role"] == "user"), None)
         recall, entries, q = None, [], query_for(prev, user)
         if brain_on and self.brain is not None:
             yield STATUS_BRAIN
-            recall = self.brain.lookup(q)
+            recall = self.brain.lookup(q, n_pages=ps.pages, graph=ps.graph)
             if recall.status == "ok":
-                entries = block_entries(recall.pages, lim.get("block_words", 600))
+                entries = block_entries(recall.pages, ps.block_words)
         yield STATUS_WRITE
-        msgs, used_entries = fit_messages(self.history, user, entries, self.model.count,
-                                          lim.get("ctx", 4096), lim.get("new_tokens", 400), lim.get("turns", 6))
+        msgs, used_entries = fit_messages(self.history, user, entries, self.model.count, ps.ctx, nt, ps.turns,
+                                          ps.prompt)
         used = pages_in(used_entries)
+        edge_set = {l for p in (recall.pages if recall else []) for l in p.edge_lines}
         text, err = "", None
         t0 = time.monotonic()
         try:
-            for piece in self.model.stream(msgs):
+            for piece in self.model.stream(msgs, max_new=nt, time_s=time_s):
                 text += piece
                 yield clean(text) or STATUS_WRITE
         except Exception as e:  # one bad message must not end the session
@@ -394,7 +528,10 @@ class Chat:
                         "brain_s": round(recall.seconds, 1) if recall else None,
                         "brain_log": recall.log if recall and recall.log else None,
                         "pages_found": [p.slug for p in recall.pages] if recall else [], "pages_used": used,
-                        "user": user, "answer": answer, "error": err, "gen_s": round(time.monotonic() - t0, 1)})
+                        "user": user, "answer": answer, "error": err, "gen_s": round(time.monotonic() - t0, 1),
+                        "answer_words": len(answer.split()), "edges_used": sum(l in edge_set for _, l in used_entries),
+                        "settings": {**asdict(ps), "new_tokens": nt, "time_s": time_s, "temperature": TEMPERATURE,
+                                     "top_p": TOP_P, "top_k": TOP_K, "thinking": False}, **(meta or {})})
         self.session.touch()
         yield shown.strip()
 
@@ -418,10 +555,14 @@ def setup_brain(cfg: dict, archive: Path, log: Path) -> str | None:
     v = r.stdout + r.stderr
     if cfg["gbrain_version"] not in v:
         return f"версия gbrain {v.strip()!r} не совпадает со снимком {cfg['gbrain_version']}"
+    done = BRAIN_HOME / ".restored-from"
+    if done.exists() and done.read_text() == archive.name:
+        return None
     shutil.rmtree(BRAIN_HOME, ignore_errors=True)
     if sh(f'env -i HOME=/root PATH={path} GBRAIN_FTS_LANGUAGE=russian gbrain backup restore "{archive}" '
           f'--into "{BRAIN_HOME}"', log):
         return "снимок мозга не восстановился"
+    done.write_text(archive.name)
     return None
 
 
@@ -437,6 +578,10 @@ class ColabModel:
         self.eos = [i for i in {im_end, self.tok.eos_token_id} if isinstance(i, int) and i >= 0]
         import transformers
         transformers.set_seed(3407)  # once per session: each answer still differs
+
+    def seed(self, n: int) -> None:
+        import transformers
+        transformers.set_seed(n)
 
     def _prompt(self, msgs: list[dict]) -> str:
         return self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
@@ -473,7 +618,7 @@ class ColabModel:
             raise err[0]
 
 
-def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool):
+def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool, preset_default: str = "A"):
     import gradio as gr
     try:
         bot = gr.Chatbot(type="messages", height=520, show_label=False)
@@ -481,13 +626,13 @@ def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool):
         bot = gr.Chatbot(height=520, show_label=False)
     skip = getattr(gr, "skip", None)
 
-    def respond(msg, hist, brain_on):
+    def respond(msg, hist, brain_on, preset_name):
         msg = (msg or "").strip()
         if not msg or chat.session.ended:
             yield hist, ""
             return
         hist = list(hist or []) + [{"role": "user", "content": msg}, {"role": "assistant", "content": ""}]
-        for shown in chat.turn(msg, bool(brain_on) and brain_ready):
+        for shown in chat.turn(msg, bool(brain_on) and brain_ready, PRESETS.get(preset_name)):
             hist[-1] = {"role": "assistant", "content": shown}
             yield hist, ""
 
@@ -504,10 +649,15 @@ def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool):
         with gr.Row():
             box = gr.Textbox(placeholder="Ваш вопрос…", show_label=False, scale=5)
             send = gr.Button("Отправить", scale=1)
-        brain = gr.Checkbox(label="Мозг (экспериментально)", value=brain_default and brain_ready,
-                            interactive=brain_ready)
+        with gr.Row():
+            brain = gr.Checkbox(label="Мозг (экспериментально)", value=brain_default and brain_ready,
+                                interactive=brain_ready)
+            preset = gr.Dropdown(choices=[("A: как было", "A"), ("B: подробный рассказ", "B"),
+                                          ("C: подробный рассказ + связи из графа", "C")],
+                                 value=preset_default if preset_default in ("A", "B", "C") else "A",
+                                 label="Режим ответа", scale=2)
         for ev in (box.submit, send.click):
-            ev(respond, [box, bot, brain], [bot, box], concurrency_limit=1, concurrency_id="chat")
+            ev(respond, [box, bot, brain, preset], [bot, box], concurrency_limit=1, concurrency_id="chat")
         gr.Timer(5).tick(notices, [bot], [bot], concurrency_limit=1, concurrency_id="chat")
     return demo
 
@@ -518,16 +668,25 @@ def read_conversations(path: Path) -> list[list[str]]:
     return [[l.strip() for l in b.splitlines() if l.strip()] for b in blocks if b.strip()]
 
 
-def selftest(path: Path, model, brain: Brain | None, cfg: dict, tag: str, out: Path) -> int:
-    """The agent's read before the owner's first session: every conversation with the brain off, then on."""
+def selftest(path: Path, model, brain: Brain | None, cfg: dict, tag: str, out: Path,
+             variants: list[str] | None = None) -> int:
+    """The agent's comparison run: every conversation under each preset, brain on. Without variants: the
+    revision 5 read (brain off, then on, today's settings). A line starting with "!long " asks for a full
+    monologue: LONG_TOKENS new tokens. Each user message gets the same seed in every variant."""
     out.unlink(missing_ok=True)
     log = Log(out)
-    for conv in read_conversations(path):
-        for brain_on in (False, True):
+    runs = [(v, PRESETS[v], True) for v in variants] if variants else [("off", None, False), ("on", None, True)]
+    for ci, conv in enumerate(read_conversations(path)):
+        for name, ps, brain_on in runs:
             chat = Chat(model, brain, log, Session(), cfg, tag)
-            for msg in conv:
-                last = list(chat.turn(msg, brain_on))[-1]
-                print(f"\n### brain={'on' if brain_on else 'off'} | {msg}\n{last}", flush=True)
+            for mi, msg in enumerate(conv):
+                long = msg.startswith(LONG_MARK)
+                msg = msg[len(LONG_MARK):] if long else msg
+                if hasattr(model, "seed"):
+                    model.seed(1000 * ci + mi)
+                last = list(chat.turn(msg, brain_on, ps, LONG_TOKENS if long else None,
+                                      {"variant": name, "conv": ci, "msg_i": mi}))[-1]
+                print(f"\n### {name} | {msg}\n{last}", flush=True)
     print(f"SELFTEST done: {out}")
     return 0
 
@@ -543,6 +702,7 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--no-release", action="store_true", help="do not unassign the VM at the end")
     ap.add_argument("--selftest", type=Path, help="no UI: run these conversations with the brain off and on")
+    ap.add_argument("--variants", default="", help="with --selftest: presets to compare, e.g. A,B,C or D")
     ap.add_argument("--brain", choices=["on", "off"], default=None,
                     help="brain switch state at start (the config's brain_default otherwise); it can be flipped in the chat")
     a = ap.parse_args(argv)
@@ -572,8 +732,8 @@ def main(argv=None) -> int:
         print(f"pip не справился, подробности в {setup_log}")
         return 1
     print(f"[3/5] загружаю модель {m['base']} + адаптер…", flush=True)
-    model = ColabModel(adir / "adapter", m["load_4bit"], lim.get("ctx", 4096), lim.get("new_tokens", 400),
-                       lim.get("repetition_penalty", 1.0))
+    model = ColabModel(adir / "adapter", m["load_4bit"], max(p.ctx for p in PRESETS.values()) + LONG_TOKENS,
+                       lim.get("new_tokens", 400), lim.get("repetition_penalty", 1.0))
     th.join()
     err = brain_err[0] if brain_err else "установка мозга не завершилась"
     ids = json.loads((a.drive / "ids.json").read_text(encoding="utf-8"))
@@ -583,8 +743,11 @@ def main(argv=None) -> int:
           + (" роликов" if words else ""), flush=True)
     env = {"HOME": "/root", "PATH": f"{BUN_BIN}:/usr/bin:/bin", "GBRAIN_HOME": str(BRAIN_HOME),
            "GBRAIN_FTS_LANGUAGE": "russian"}
+    tf = a.drive / "titles.json"
+    titles = json.loads(tf.read_text(encoding="utf-8")) if tf.exists() else {}
     brain = None if err else Brain([str(BUN_BIN / "gbrain")], env, ids, lim.get("brain_s", 20),
-                                   search_cmd=cfg.get("brain_cmd", "search"), words=words)
+                                   search_cmd=cfg.get("brain_cmd", "search"), words=words, titles=titles,
+                                   author=cfg.get("author_slug", AUTHOR_SLUG))
     print("[4/5] проверка: один запрос в мозг и один пробный ответ…", flush=True)
     if brain is not None:
         r = brain.lookup(cfg["warmup_query"])
@@ -596,7 +759,11 @@ def main(argv=None) -> int:
     warm = "".join(model.stream([{"role": "user", "content": "Привет! Как дела?"}], max_new=24))
     print(f"  модель: {clean(warm)[:60]!r}")
     if a.selftest:
-        return selftest(a.selftest, model, brain, cfg, tag, WORK / f"selftest-{tag}.jsonl")
+        vs = [v.strip() for v in a.variants.split(",") if v.strip()]
+        name = f"selftest-{tag}" + (f"-{''.join(vs)}" if vs else "")
+        rc = selftest(a.selftest, model, brain, cfg, tag, WORK / f"{name}.jsonl", vs or None)
+        shutil.copyfile(WORK / f"{name}.jsonl", a.drive / "logs" / f"{name}-{stamp}.jsonl")
+        return rc
     session = Session(lim.get("idle_min", 20) * 60, lim.get("total_min", 60) * 60, lim.get("warn_min", 2) * 60)
     chat = Chat(model, brain, log, session, cfg, tag)
     header = (f"**{'9B' if tag == '9b' else '4B'}** · проба, обучена на {m.get('pairs', 444)} парах · "
@@ -604,7 +771,7 @@ def main(argv=None) -> int:
               + " · ответы сгенерированы, не слова автора")
     log.write({"event": "start", "model": tag, "base": m["base"], "snapshot": cfg["snapshot_utc"],
                "brain": err or "ok", "load_s": round(time.monotonic() - t_start)})
-    demo = build_ui(chat, header, brain_at_start(a.brain, cfg), brain is not None)
+    demo = build_ui(chat, header, brain_at_start(a.brain, cfg), brain is not None, cfg.get("chat_preset", "A"))
     demo.queue(default_concurrency_limit=1)
     demo.launch(server_name="0.0.0.0", server_port=a.port, share=False, prevent_thread_lock=True, inline=False,
                 quiet=True)

@@ -82,6 +82,11 @@ if mode == "fail":
 if cmd == "search":
     sys.stdout.buffer.write((d / ("search_empty.out" if mode == "empty" else "search.out")).read_bytes())
     sys.stderr.write("[gbrain] vector search unavailable\n")
+elif cmd in ("links", "backlinks"):
+    if mode == "hang_back" and cmd == "backlinks":
+        time.sleep(30)
+    f = d / (cmd + "__" + arg.replace("/", "__") + ".out")
+    sys.stdout.buffer.write(f.read_bytes() if f.exists() else b"[]\n")
 elif cmd == "get":
     p = d / "pages" / (arg.replace("/", "__") + ".md")
     if not p.exists():
@@ -173,13 +178,14 @@ def test_brain_timeout_kills_the_call(fake_brain):
 
 class FakeModel:
     def __init__(self, fail_on=None):
-        self.seen, self.fail_on = [], fail_on
+        self.seen, self.fail_on, self.max_new = [], fail_on, []
 
     def count(self, msgs):
         return words(msgs)
 
-    def stream(self, msgs):
+    def stream(self, msgs, max_new=None, time_s=None):
         self.seen.append(msgs)
+        self.max_new.append(max_new)
         if self.fail_on and self.fail_on in msgs[-1]["content"]:
             yield "нача"
             raise RuntimeError("CUDA out of memory")
@@ -326,3 +332,165 @@ def test_build_words_first_directory_wins(tmp_path):
     (b / "x.md").write_text("---\nvideo_id: V1\n---\n\n[0:00:01] другое\n", encoding="utf-8")
     (b / "y.md").write_text("---\nvideo_id: V2\n---\n\n[1:00:00] ещё\n", encoding="utf-8")
     assert cp.build_words(a, b) == {"V1": [[62, "слово"]], "V2": [[3600, "ещё"]]}
+
+
+# ---------- chat v2: graph edges, presets, settings in the log ----------
+
+LINKS_OUT = """UPGRADE_AVAILABLE 0.60.794.0 0.60.800.0
+[
+  {
+    "from_slug": "people/ivan-testov",
+    "to_slug": "places/ulitsa-primernaya",
+    "link_type": "lived_in",
+    "context": "yt:XyZxYzXyZ12 t=0:01:05 | утверждает | «жил там | долго»"
+  },
+  {
+    "from_slug": "people/ivan-testov",
+    "to_slug": "people/avtor-kanala",
+    "link_type": "knows",
+    "context": "yt:Ab-CdEfGh1 t=0:30:50 | утверждает | «знаю его»"
+  },
+  {"from_slug": "people/ivan-testov", "to_slug": "people/x"},
+  {
+    "from_slug": "people/ivan-testov",
+    "to_slug": "people/petr-testov",
+    "link_type": "parent_of",
+    "context": "no yt here"
+  }
+]
+[gbrain notice upgrade kind=info]
+"""
+BACK_OUT = """[
+  {
+    "from_slug": "people/petr-testov",
+    "to_slug": "people/ivan-testov",
+    "link_type": "parent_of",
+    "context": "yt:NoWordsVid t=0:00:05 | так называемый | «это мой сын»"
+  }
+]
+"""
+TITLES = {"people/ivan-testov": "Иван Тестов", "places/ulitsa-primernaya": "Примерная улица",
+          "people/petr-testov": "Пётр Тестов"}
+
+
+def test_parse_edges_with_notices_and_bad_records():
+    e = cc.parse_edges(LINKS_OUT)
+    assert [x.rel for x in e] == ["lived_in", "knows"]  # missing context and no yt: skipped
+    assert e[0].vid == "XyZxYzXyZ12" and e[0].ts == "0:01:05" and e[0].quote == "жил там | долго"
+    assert cc.parse_edges("[]\n") == [] and cc.parse_edges("UPGRADE_AVAILABLE x\n") == []
+    assert cc.parse_edges("[\n  {broken\n]\n") == []
+    assert cc.parse_edges("[gbrain notice x]\n" + BACK_OUT)[0].src == "people/petr-testov"
+
+
+def test_pick_edges_dedupes_and_puts_author_last():
+    e = cc.parse_edges(LINKS_OUT)
+    picked = cc.pick_edges([e[1], e[0], e[0]], k=3)
+    assert [x.rel for x in picked] == ["lived_in", "knows"]
+    assert len(cc.pick_edges(e * 5, k=1)) == 1
+
+
+def test_edge_line_uses_his_words_else_the_graph_quote():
+    vid_slug = {v: k for k, v in IDS.items()}
+    words = {"XyZxYzXyZ12": [[66, "я там жил долго"]]}
+    e_lived, e_knows = cc.parse_edges(LINKS_OUT)
+    assert cc.edge_line(e_lived, TITLES, words, vid_slug) == \
+        "- Иван Тестов — жил в — Примерная улица: «я там жил долго» (запись 2011-07-03, 0:01:05)"
+    assert cc.edge_line(e_knows, TITLES, words, vid_slug) == \
+        "- Иван Тестов — знаком с — я: по записи графа: «знаю его» (запись 2011-04-09, 0:30:50)"
+    back = cc.parse_edges(BACK_OUT)[0]
+    assert cc.edge_line(back, {}, None, {}) == \
+        "- petr-testov — родитель для — ivan-testov: по записи графа: «это мой сын» (0:00:05)"
+
+
+def _with_edges(fake_brain, mode="ok"):
+    (fake_brain.dir / "links__people__ivan-testov.out").write_text(LINKS_OUT, encoding="utf-8")
+    (fake_brain.dir / "backlinks__people__ivan-testov.out").write_text(BACK_OUT, encoding="utf-8")
+    b = fake_brain(mode)
+    b.titles = TITLES
+    return b
+
+
+def test_lookup_graph_adds_edges_to_person_pages(fake_brain):
+    r = _with_edges(fake_brain).lookup("Тестов", n_pages=4, graph=True)
+    person = next(p for p in r.pages if p.slug == "people/ivan-testov")
+    assert len(person.edge_lines) == 3 and person.edge_lines[-1].startswith("- Иван Тестов — знаком с — я")
+    place = next(p for p in r.pages if p.slug == "places/ulitsa-primernaya")
+    assert place.edge_lines == []  # only people pages get graph calls
+    calls = (fake_brain.dir / "calls").read_text(encoding="utf-8").splitlines()
+    assert "links\tpeople/ivan-testov" in calls and "backlinks\tpeople/ivan-testov" in calls
+    r = _with_edges(fake_brain).lookup("Тестов")
+    assert all(not p.edge_lines for p in r.pages)  # graph off: no edges
+
+
+def test_lookup_graph_keeps_pages_when_backlinks_hang(fake_brain):
+    t = time.monotonic()
+    b = _with_edges(fake_brain, "hang_back")
+    b.budget_s = 6.0
+    r = b.lookup("Тестов", n_pages=4, graph=True)
+    assert time.monotonic() - t < 12 and r.status == "ok"
+    person = next(p for p in r.pages if p.slug == "people/ivan-testov")
+    assert person.edge_lines and "timeout" in r.log  # links came back, backlinks were killed
+
+
+def test_block_puts_edges_after_three_moments():
+    p = cc.Page("people/x", "X", "person", [cc.Moment("media/youtube/20100101-a-a", f"0:0{i}", f"m{i}", None)
+                                            for i in range(5)], edge_lines=["- X — сосед — Y (0:01)"])
+    lines = [l for _, l in cc.block_entries([p], 1000)]
+    assert lines[0] == "X:" and lines[4] == "- X — сосед — Y (0:01)" and lines[5].startswith("- заметка: m3")
+
+
+def test_presets_drive_fit_and_generation(fake_brain):
+    model = FakeModel()
+    chat = cc.Chat(model, _with_edges(fake_brain), cc.Log(fake_brain.dir / "log.jsonl"), cc.Session(), {}, "9b")
+    list(chat.turn("кто такой Тестов", True, cc.PRESETS["C"]))
+    list(chat.turn("ещё", True, cc.PRESETS["A"]))
+    list(chat.turn("и монолог", False, cc.PRESETS["B"], new_tokens=3000))
+    assert model.max_new == [1000, 400, 3000]
+    first = model.seen[0][0]
+    assert first["role"] == "system" and first["content"].startswith(cc.DEFAULT_PROMPT)
+    assert "— жил в —" in first["content"]
+    assert model.seen[1][0]["content"].startswith(cc.BLOCK_INTRO)  # A: no prompt, today's intro
+    assert model.seen[2][0] == {"role": "system", "content": cc.DEFAULT_PROMPT}  # B, brain off: prompt only
+    recs = [json.loads(l) for l in (fake_brain.dir / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert recs[0]["settings"]["name"] == "C" and recs[0]["settings"]["graph"] is True
+    assert recs[0]["edges_used"] == 3 and recs[1]["edges_used"] == 0
+    assert recs[2]["settings"]["new_tokens"] == 3000 and recs[2]["settings"]["time_s"] == cc.LONG_S
+    assert recs[0]["settings"]["temperature"] == cc.TEMPERATURE and recs[0]["answer_words"] == 3
+
+
+def test_selftest_variants_same_seed_and_long_lines(tmp_path, fake_brain):
+    f = tmp_path / "convs.txt"
+    f.write_text("Привет\n!long Расскажи всё\n\nЕщё\n", encoding="utf-8")
+
+    class Seeded(FakeModel):
+        seeds: list = []
+
+        def seed(self, n):
+            self.seeds.append(n)
+    model = Seeded()
+    assert cc.selftest(f, model, fake_brain(), {}, "9b", tmp_path / "st.jsonl", ["A", "C"]) == 0
+    recs = [json.loads(l) for l in (tmp_path / "st.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(r["variant"], r["conv"], r["msg_i"]) for r in recs] == [
+        ("A", 0, 0), ("A", 0, 1), ("C", 0, 0), ("C", 0, 1), ("A", 1, 0), ("C", 1, 0)]
+    assert model.seeds == [0, 1, 0, 1, 1000, 1000]
+    assert recs[1]["user"] == "Расскажи всё" and model.max_new == [400, 3000, 1000, 3000, 400, 1000]
+
+
+def test_preset_from_config():
+    assert cc.preset_from({"chat_preset": "C"}) is cc.PRESETS["C"]
+    p = cc.preset_from({"limits": {"ctx": 2048, "new_tokens": 300}})
+    assert (p.ctx, p.new_tokens, p.prompt, p.graph) == (2048, 300, "", False)
+
+
+def test_build_titles_keys_full_slug(tmp_path):
+    (tmp_path / "people").mkdir()
+    (tmp_path / "people" / "ivan-testov.md").write_text("---\ntitle: Иван Тестов\n---\n", encoding="utf-8")
+    (tmp_path / "people" / "no-title.md").write_text("no frontmatter", encoding="utf-8")
+    assert cp.build_titles(tmp_path) == {"people/ivan-testov": "Иван Тестов"}
+
+
+def test_pick_edges_prefers_distinct_transcript_windows():
+    e = [cc.Edge("people/a", "people/b", "same_as", "V", "0:13:53", "", ""),
+         cc.Edge("people/a", "people/c", "knows", "V", "0:13:49", "", ""),
+         cc.Edge("people/a", "people/d", "knows", "W", "0:04:49", "", "")]
+    assert [x.dst for x in cc.pick_edges(e, k=2)] == ["people/b", "people/d"]
