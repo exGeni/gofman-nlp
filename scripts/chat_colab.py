@@ -697,7 +697,7 @@ def brain_at_start(flag: str | None, cfg: dict) -> bool:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", choices=["4b", "9b"], default=None)
+    ap.add_argument("--model", default=None, help="a key of chat_config.json models: 4b, 9b, 9b-long")
     ap.add_argument("--drive", type=Path, default=DRIVE)
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--no-release", action="store_true", help="do not unassign the VM at the end")
@@ -766,7 +766,7 @@ def main(argv=None) -> int:
         return rc
     session = Session(lim.get("idle_min", 20) * 60, lim.get("total_min", 60) * 60, lim.get("warn_min", 2) * 60)
     chat = Chat(model, brain, log, session, cfg, tag)
-    header = (f"**{'9B' if tag == '9b' else '4B'}** · проба, обучена на {m.get('pairs', 444)} парах · "
+    header = (f"**{tag.upper()}** · проба, обучена на {m.get('pairs', 444)} парах · "
               f"снимок мозга {cfg['snapshot_utc']}" + ("" if brain else " (недоступен)")
               + " · ответы сгенерированы, не слова автора")
     log.write({"event": "start", "model": tag, "base": m["base"], "snapshot": cfg["snapshot_utc"],

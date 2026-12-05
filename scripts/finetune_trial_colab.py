@@ -180,7 +180,8 @@ def child(a) -> int:
 
     def make_trainer(m, texts, callbacks, max_steps=-1):
         tok.padding_side = "right"
-        cfg = dict(per_device_train_batch_size=2, gradient_accumulation_steps=4, num_train_epochs=1, warmup_steps=5,
+        cfg = dict(per_device_train_batch_size=a.batch, gradient_accumulation_steps=a.accum, num_train_epochs=1,
+                   warmup_steps=5,
                    max_steps=max_steps, learning_rate=2e-4, logging_steps=1, optim="adamw_8bit", seed=SEED,
                    output_dir=str(out / "trainer"), report_to="none", dataset_num_proc=1, save_strategy="no",
                    dataset_text_field="text")
@@ -196,7 +197,7 @@ def child(a) -> int:
         return tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
     few_tokens = max(len(tok(prompt(q["q"], True))["input_ids"]) for q in qs)
     S["fewshot_prompt_tokens_max"] = few_tokens
-    gen_len = max(a.max_len, few_tokens + MAX_NEW_TOKENS)  # raise the context when the examples need it
+    gen_len = max(a.max_len, few_tokens + a.max_new)  # raise the context when the examples need it
     S["context_for_answers"] = gen_len
 
     def answer(arm: str, with_few: bool, f) -> bool:
@@ -207,7 +208,7 @@ def child(a) -> int:
                 return False
             transformers.set_seed(SEED)
             ids = tok(prompt(q["q"], with_few), return_tensors="pt").to(model.device)
-            g = model.generate(**ids, max_new_tokens=MAX_NEW_TOKENS, temperature=0.7, top_p=0.8, top_k=20,
+            g = model.generate(**ids, max_new_tokens=a.max_new, temperature=0.7, top_p=0.8, top_k=20,
                                do_sample=True)
             new = g[0][ids["input_ids"].shape[1]:]
             f.write(json.dumps({"qnum": q["qnum"], "q": q["q"], "arm": arm,
@@ -306,6 +307,9 @@ def main(argv=None) -> int:
     ap.add_argument("--max-minutes", type=float, default=35.0)
     ap.add_argument("--save-reserve", type=float, default=60.0, help="seconds kept for writing outputs")
     ap.add_argument("--max-len", type=int, default=2048)
+    ap.add_argument("--batch", type=int, default=2, help="per-device batch (1 for long-form pairs)")
+    ap.add_argument("--accum", type=int, default=4, help="gradient accumulation steps")
+    ap.add_argument("--max-new", type=int, default=MAX_NEW_TOKENS, help="new tokens per answer")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--project", type=Path, help="summary.json of a 4B run: print the 9B projection and exit")
     ap.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
