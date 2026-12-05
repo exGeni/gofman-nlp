@@ -494,3 +494,13 @@ def test_pick_edges_prefers_distinct_transcript_windows():
          cc.Edge("people/a", "people/c", "knows", "V", "0:13:49", "", ""),
          cc.Edge("people/a", "people/d", "knows", "W", "0:04:49", "", "")]
     assert [x.dst for x in cc.pick_edges(e, k=2)] == ["people/b", "people/d"]
+
+
+def test_selftest_resumes_from_a_conversation(tmp_path, fake_brain):
+    f = tmp_path / "convs.txt"
+    f.write_text("Раз\n\nДва\n\nТри\n", encoding="utf-8")
+    out = tmp_path / "st.jsonl"
+    out.write_text('{"kept": true}\n', encoding="utf-8")
+    assert cc.selftest(f, FakeModel(), fake_brain(), {}, "9b", out, ["A"], start_conv=1) == 0
+    recs = [json.loads(l) for l in out.read_text(encoding="utf-8").splitlines()]
+    assert recs[0] == {"kept": True} and [r["conv"] for r in recs[1:]] == [1, 2]

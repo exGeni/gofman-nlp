@@ -669,14 +669,17 @@ def read_conversations(path: Path) -> list[list[str]]:
 
 
 def selftest(path: Path, model, brain: Brain | None, cfg: dict, tag: str, out: Path,
-             variants: list[str] | None = None) -> int:
+             variants: list[str] | None = None, start_conv: int = 0) -> int:
     """The agent's comparison run: every conversation under each preset, brain on. Without variants: the
     revision 5 read (brain off, then on, today's settings). A line starting with "!long " asks for a full
     monologue: LONG_TOKENS new tokens. Each user message gets the same seed in every variant."""
-    out.unlink(missing_ok=True)
+    if not start_conv:
+        out.unlink(missing_ok=True)  # a resumed run (start_conv > 0) appends to what is there
     log = Log(out)
     runs = [(v, PRESETS[v], True) for v in variants] if variants else [("off", None, False), ("on", None, True)]
     for ci, conv in enumerate(read_conversations(path)):
+        if ci < start_conv:
+            continue
         for name, ps, brain_on in runs:
             chat = Chat(model, brain, log, Session(), cfg, tag)
             for mi, msg in enumerate(conv):
@@ -702,6 +705,7 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--no-release", action="store_true", help="do not unassign the VM at the end")
     ap.add_argument("--selftest", type=Path, help="no UI: run these conversations with the brain off and on")
+    ap.add_argument("--start-conv", type=int, default=0, help="with --selftest: resume from this conversation")
     ap.add_argument("--variants", default="", help="with --selftest: presets to compare, e.g. A,B,C or D")
     ap.add_argument("--brain", choices=["on", "off"], default=None,
                     help="brain switch state at start (the config's brain_default otherwise); it can be flipped in the chat")
@@ -761,7 +765,7 @@ def main(argv=None) -> int:
     if a.selftest:
         vs = [v.strip() for v in a.variants.split(",") if v.strip()]
         name = f"selftest-{tag}" + (f"-{''.join(vs)}" if vs else "")
-        rc = selftest(a.selftest, model, brain, cfg, tag, WORK / f"{name}.jsonl", vs or None)
+        rc = selftest(a.selftest, model, brain, cfg, tag, WORK / f"{name}.jsonl", vs or None, a.start_conv)
         shutil.copyfile(WORK / f"{name}.jsonl", a.drive / "logs" / f"{name}-{stamp}.jsonl")
         return rc
     session = Session(lim.get("idle_min", 20) * 60, lim.get("total_min", 60) * 60, lim.get("warn_min", 2) * 60)
