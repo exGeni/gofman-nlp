@@ -83,3 +83,10 @@ def test_cut_points_keep_pieces_short_and_cut_in_a_pause():
     assert all(0 < e - s <= aw.PIECE_S * sr for s, e in zip(starts, ends))
     assert 22 * sr <= ends[0] <= 22.5 * sr  # the first cut falls in the pause
     assert aw.cut_points(np.zeros(10 * sr, dtype=np.float32)) == [10 * sr]  # short: one piece
+
+
+def test_log_tail_names_the_install_error(tmp_path):
+    log = tmp_path / "s.log"
+    log.write_text("Collecting x\nERROR: No matching distribution found for onnx==1.19.*\ndone\n", encoding="utf-8")
+    assert "onnx==1.19" in cc.log_tail(log)
+    assert cc.log_tail(tmp_path / "none.log") == "журнал установки не прочитан"

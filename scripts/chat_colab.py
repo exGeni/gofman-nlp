@@ -715,6 +715,16 @@ def sh(cmd: str, log: Path | None = None) -> int:
         return subprocess.run(["bash", "-lc", cmd], stdout=f, stderr=subprocess.STDOUT).returncode
 
 
+def log_tail(log: Path, n: int = 2, width: int = 240) -> str:
+    """The last error lines of a setup log, for a failure reason the owner can read in the chat."""
+    try:
+        lines = [l.strip() for l in log.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+    except OSError:
+        return "журнал установки не прочитан"
+    errs = [l for l in lines if re.search(r"error|Error|ERROR|No module", l)] or lines
+    return " | ".join(errs[-n:])[-width:] or "журнал установки пуст"
+
+
 def setup_brain(cfg: dict, archive: Path, log: Path) -> str | None:
     """Install bun + the pinned gbrain and restore the archive. Returns an error line or None."""
     if sh(f'curl -fsSL https://bun.sh/install | bash -s "bun-v{cfg["bun_version"]}"', log):
@@ -771,12 +781,16 @@ def setup_asr(drive: Path, acfg: dict, log: Path) -> tuple[str | None, list[str]
     if not py.exists() and sh(f"python3 -m venv --system-site-packages {ASR_ENV} || "
                               f"uv venv --system-site-packages --seed {ASR_ENV}", log):
         return "не создалось окружение для распознавания", None
-    if sh(f'{py} -m pip install -q "{acfg["pip"]}" soundfile', log):
-        return "GigaAM не установился", None
-    if sh(f'{py} -c "import torchaudio"', log) and sh(
-            f'{py} -m pip install -q "torchaudio==$({py} -c "import torch; print(torch.__version__.split(\'+\')[0])")"',
-            log):
-        return "torchaudio не установился", None
+    # GigaAM's exact pins (hydra 1.3.*, onnx 1.19.*, onnxruntime 1.23.*) failed to resolve on Colab's Python
+    # (2026-12-15): the package itself without its pins, then what it imports, at versions pip finds for this Python.
+    if sh(f'{py} -m pip install -q --no-deps "{acfg["pip"]}"', log) or \
+            sh(f"{py} -m pip install -q hydra-core omegaconf onnxruntime sentencepiece soundfile tqdm", log):
+        return "GigaAM не установился: " + log_tail(log), None
+    if sh(f'{py} -c "import gigaam"', log):  # torchaudio missing or built for another torch: match Colab's torch
+        sh(f'{py} -m pip install -q "torchaudio==$({py} -c "import torch; print(torch.__version__.split(\'+\')[0])")"',
+           log)
+        if sh(f'{py} -c "import gigaam"', log):
+            return "GigaAM не импортируется: " + log_tail(log), None
     worker = Path(__file__).with_name("asr_worker.py")
     if not worker.exists():
         worker = drive / "asr_worker.py"
@@ -1015,8 +1029,11 @@ def main(argv=None) -> int:
     if ears is not None:  # CPU only: installs and loads in the background, ready long before the text model
 
         def start_ears():
-            res = setup_asr(a.drive, acfg, setup_log)
+            alog = WORK / "asr-setup.log"
+            res = setup_asr(a.drive, acfg, alog)
             ears.fail(res[0]) if res[0] else ears.start(res[1])
+            if ears.state != "ready" and alog.exists():  # the agent reads it from Drive without a cell
+                shutil.copyfile(alog, a.drive / "logs" / f"asr-setup-{stamp}.log")
             print(f"  микрофон: {ears.state} {ears.reason} {ears.info}".rstrip(), flush=True)
         threading.Thread(target=start_ears, daemon=True).start()
     print(f"[3/5] загружаю модель {m['base']} + адаптер…", flush=True)
