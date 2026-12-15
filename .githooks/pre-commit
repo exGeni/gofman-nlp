@@ -1,0 +1,16 @@
+#!/bin/sh
+# Refuse names of real people from the corpus in the staged files (scripts/name_scan.py, docs/dataset.md).
+# Installed with: git config core.hooksPath .githooks
+root=$(git rev-parse --show-toplevel) || exit 1
+py=""
+for c in "$root/.venv/Scripts/python.exe" "$root/.venv/bin/python"; do
+  [ -x "$c" ] && py="$c" && break
+done
+[ -n "$py" ] || py=$(command -v python3 || command -v python) || { echo "name_scan: no python found" >&2; exit 1; }
+"$py" -W ignore "$root/scripts/name_scan.py" || exit 1
+# chain a hook that was installed before core.hooksPath pointed here
+legacy="$(git rev-parse --git-dir)/hooks/pre-commit"
+if [ -x "$legacy" ] && ! grep -q "scripts/name_scan.py" "$legacy"; then
+  exec "$legacy" "$@"
+fi
+exit 0
