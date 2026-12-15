@@ -90,3 +90,24 @@ def test_log_tail_names_the_install_error(tmp_path):
     log.write_text("Collecting x\nERROR: No matching distribution found for onnx==1.19.*\ndone\n", encoding="utf-8")
     assert "onnx==1.19" in cc.log_tail(log)
     assert cc.log_tail(tmp_path / "none.log") == "журнал установки не прочитан"
+
+
+def test_make_env_refuses_without_uv_or_pip(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(cc, "sh", lambda cmd, log=None: calls.append(cmd) or 1)
+    assert cc.make_env(tmp_path / "env", tmp_path / "s.log") is None
+    assert any("pip install -q uv" in c for c in calls)
+
+
+def test_make_env_falls_back_to_uv_pip(tmp_path, monkeypatch):
+    env = tmp_path / "env"
+
+    def fake(cmd, log=None):
+        if cmd.startswith("uv venv"):
+            (env / "bin").mkdir(parents=True); (env / "bin" / "python").write_text("")
+            return 0
+        if "-m pip --version" in cmd:
+            return 1  # a venv without pip, as Colab gave on 2026-12-15
+        return 0
+    monkeypatch.setattr(cc, "sh", fake)
+    assert cc.make_env(env, tmp_path / "s.log") == f"uv pip install -q --python {env / 'bin' / 'python'}"

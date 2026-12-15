@@ -715,6 +715,23 @@ def sh(cmd: str, log: Path | None = None) -> int:
         return subprocess.run(["bash", "-lc", cmd], stdout=f, stderr=subprocess.STDOUT).returncode
 
 
+def make_env(env: Path, log: Path) -> str | None:
+    """A venv on top of Colab's packages (its torch), with a working installer. Returns the pip command prefix,
+    or None. Colab (2026-12-15): `python3 -m venv` no longer gives a venv with pip, so uv makes and fills it;
+    a half-made env from an earlier run is made again."""
+    py = env / "bin" / "python"
+    if py.exists() and sh(f"{py} -m pip --version", log) == 0:
+        return f"{py} -m pip install -q"
+    if sh("command -v uv", log) and sh("python3 -m pip install -q uv", log):
+        return None
+    shutil.rmtree(env, ignore_errors=True)
+    if sh(f"uv venv -q --system-site-packages --seed {env}", log) or not py.exists():
+        return None
+    if sh(f"{py} -m pip --version", log) == 0:
+        return f"{py} -m pip install -q"
+    return f"uv pip install -q --python {py}"
+
+
 def log_tail(log: Path, n: int = 2, width: int = 240) -> str:
     """The last error lines of a setup log, for a failure reason the owner can read in the chat."""
     try:
@@ -760,11 +777,11 @@ def setup_voice(drive: Path, vcfg: dict, log: Path) -> tuple[str | None, list[st
         shutil.rmtree(dst, ignore_errors=True)
         shutil.copytree(src, dst)
     py = TTS_ENV / "bin" / "python"
-    if not py.exists() and sh(f"python3 -m venv --system-site-packages {TTS_ENV} || "
-                              f"uv venv --system-site-packages --seed {TTS_ENV}", log):
-        return "не создалось окружение для голоса", None
-    if sh(f"{py} -m pip install -q qwen-tts soundfile", log):
-        return "qwen-tts не установился", None
+    pip = make_env(TTS_ENV, log)
+    if pip is None:
+        return "не создалось окружение для голоса: " + log_tail(log), None
+    if sh(f"{pip} qwen-tts soundfile", log):
+        return "qwen-tts не установился: " + log_tail(log), None
     worker = Path(__file__).with_name("tts_worker.py")
     if not worker.exists():
         worker = drive / "tts_worker.py"
@@ -778,17 +795,16 @@ def setup_asr(drive: Path, acfg: dict, log: Path) -> tuple[str | None, list[str]
     if not shutil.which("ffmpeg"):
         return "нет ffmpeg на машине", None
     py = ASR_ENV / "bin" / "python"
-    if not py.exists() and sh(f"python3 -m venv --system-site-packages {ASR_ENV} || "
-                              f"uv venv --system-site-packages --seed {ASR_ENV}", log):
-        return "не создалось окружение для распознавания", None
-    # GigaAM's exact pins (hydra 1.3.*, onnx 1.19.*, onnxruntime 1.23.*) failed to resolve on Colab's Python
-    # (2026-12-15): the package itself without its pins, then what it imports, at versions pip finds for this Python.
-    if sh(f'{py} -m pip install -q --no-deps "{acfg["pip"]}"', log) or \
-            sh(f"{py} -m pip install -q hydra-core omegaconf onnxruntime sentencepiece soundfile tqdm", log):
+    pip = make_env(ASR_ENV, log)
+    if pip is None:
+        return "не создалось окружение для распознавания: " + log_tail(log), None
+    # The package without its exact pins (hydra 1.3.*, onnx 1.19.*, onnxruntime 1.23.*), then what it imports,
+    # at versions found for Colab's Python: its pins may not exist for a newer Python.
+    if sh(f'{pip} --no-deps "{acfg["pip"]}"', log) or \
+            sh(f"{pip} hydra-core omegaconf onnxruntime sentencepiece soundfile tqdm", log):
         return "GigaAM не установился: " + log_tail(log), None
     if sh(f'{py} -c "import gigaam"', log):  # torchaudio missing or built for another torch: match Colab's torch
-        sh(f'{py} -m pip install -q "torchaudio==$({py} -c "import torch; print(torch.__version__.split(\'+\')[0])")"',
-           log)
+        sh(f'{pip} "torchaudio==$({py} -c "import torch; print(torch.__version__.split(\'+\')[0])")"', log)
         if sh(f'{py} -c "import gigaam"', log):
             return "GigaAM не импортируется: " + log_tail(log), None
     worker = Path(__file__).with_name("asr_worker.py")
@@ -1021,7 +1037,7 @@ def main(argv=None) -> int:
     voice = Voice(vcfg.get("timeout_s", 240)) if vcfg else None
     vsetup: list = []
     if voice is not None:  # env + checkpoint copy now, in the background; the worker starts after the text model
-        vsetup.append(threading.Thread(target=lambda: vsetup.append(setup_voice(a.drive, vcfg, setup_log)),
+        vsetup.append(threading.Thread(target=lambda: vsetup.append(setup_voice(a.drive, vcfg, WORK / "tts-setup.log")),
                                        daemon=True))
         vsetup[0].start()
     acfg = {**ASR, **cfg.get("asr", {})}
@@ -1072,6 +1088,8 @@ def main(argv=None) -> int:
             else:
                 voice.start(res[1])
             print(f"  голос: {voice.state} {voice.reason} {voice.info}".rstrip(), flush=True)
+            if voice.state != "ready" and (WORK / "tts-setup.log").exists():  # the agent reads it from Drive
+                shutil.copyfile(WORK / "tts-setup.log", a.drive / "logs" / f"tts-setup-{stamp}.log")
         vth = threading.Thread(target=start_voice, daemon=True)
         vth.start()
         if a.selftest:
