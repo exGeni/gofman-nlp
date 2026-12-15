@@ -20,8 +20,8 @@ message for this turn only (never into the history), fitted after the chat templ
 Under every answer one note: "мозг выключен", "в мозге ничего не найдено", "мозг не ответил · ответ без контекста"
 or "страницы, переданные модели (не цитаты)" with the pages that went into the prompt. One message at a time.
 
-Voice out (tts_worker.py, the fine-tuned Qwen3-TTS) and voice in (asr_worker.py, GigaAM on the CPU: the recorded
-question becomes the text message) run as separate processes in their own venvs; either failing leaves text chat.
+Voice out (tts_worker.py, the fine-tuned Qwen3-TTS) runs as a separate process in its own venv; if it fails, the
+text chat goes on. The chat opens in its own browser tab (more room than the notebook cell) and in the cell.
 
 Session: 20 minutes without a message or 60 in total → "сессия завершена", the log is closed and the VM released
 (google.colab.runtime.unassign); a warning 2 minutes before the idle cutoff. Every answer is appended to
@@ -53,11 +53,6 @@ BRAIN_HOME = Path("/content/brain")
 BUN_BIN = Path("/root/.bun/bin")
 TTS_ENV = Path("/content/ttsenv")
 TTS_OUT = Path("/content/tts")
-ASR_ENV = Path("/content/asrenv")
-# The microphone (owner's choice A2, 2026-12-15): GigaAM at the commit asr_colab.py pins, the e2e model (punctuation
-# and normalised text), on the CPU so the GPU stays with the text model and the voice. chat_config.json "asr" wins.
-ASR = {"model": "v3_e2e_rnnt", "device": "cpu", "max_s": 120, "timeout_s": 120,
-       "pip": "gigaam @ git+https://github.com/salute-developers/GigaAM@e9bbf2e773eedd217c6f0d3b89b9728c41332b7d"}
 GPU_LOCK = threading.Lock()  # one GPU job at a time: an answer or a voicing, never both
 
 NOTE_OFF = "мозг выключен"
@@ -497,7 +492,6 @@ def preset_from(cfg: dict) -> Preset:
 
 VOICE_LOADING = "голос ещё загружается"
 VOICE_OFF = "голос не подключён"
-MIC_OFF = "микрофон не подключён"
 MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 URL_RE = re.compile(r"https?://\S+")
 SENT_RE = re.compile(r"(?<=[.!?…])\s+")
@@ -629,28 +623,6 @@ class Voice:
             self.restarts += 1
             self._spawn()
         return error
-
-
-class Ears(Voice):
-    """The microphone: asr_worker.py (GigaAM on the CPU, so no GPU_LOCK) turns a recording into the question's
-    text. Same worker handling as Voice: one restart, then the microphone is off and the text box still works."""
-
-    what, loading, env_extra = "микрофон", "распознавание речи ещё загружается", {}
-
-    def hear(self, path: str | None) -> dict:
-        """{"text", "seconds", "compute_s"} or {"error": reason}."""
-        if not path:
-            return {"error": "нет записи"}
-        if self.state != "ready":
-            return {"error": self.reason}
-        self.n += 1
-        msg = self._ask({"id": f"a{self.n}", "path": str(path)})
-        if msg is None:
-            return {"error": self._restart("микрофон отключён: распознавание дважды не ответило",
-                                           "распознавание не ответило вовремя")}
-        if not msg.get("error") and not (msg.get("text") or "").strip():
-            return {**msg, "error": "в записи не распознано ни слова"}
-        return msg
 
 
 # ---------- one chat turn (UI-free, tested with fakes) ----------
@@ -788,32 +760,6 @@ def setup_voice(drive: Path, vcfg: dict, log: Path) -> tuple[str | None, list[st
     return None, [str(py), str(worker), "--ckpt", str(dst), "--out", str(TTS_OUT), "--speaker", vcfg["speaker"]]
 
 
-def setup_asr(drive: Path, acfg: dict, log: Path) -> tuple[str | None, list[str] | None]:
-    """A venv for GigaAM on top of Colab's torch (its numpy/onnx/hydra pins stay out of the unsloth env).
-    torchaudio must match the torch it sits on: when the venv cannot import it, the matching version is installed.
-    Returns (error line, None) or (None, the worker command)."""
-    if not shutil.which("ffmpeg"):
-        return "нет ffmpeg на машине", None
-    py = ASR_ENV / "bin" / "python"
-    pip = make_env(ASR_ENV, log)
-    if pip is None:
-        return "не создалось окружение для распознавания: " + log_tail(log), None
-    # The package without its exact pins (hydra 1.3.*, onnx 1.19.*, onnxruntime 1.23.*), then what it imports,
-    # at versions found for Colab's Python: its pins may not exist for a newer Python.
-    if sh(f'{pip} --no-deps "{acfg["pip"]}"', log) or \
-            sh(f"{pip} hydra-core omegaconf onnxruntime sentencepiece soundfile tqdm", log):
-        return "GigaAM не установился: " + log_tail(log), None
-    if sh(f'{py} -c "import gigaam"', log):  # torchaudio missing or built for another torch: match Colab's torch
-        sh(f'{pip} "torchaudio==$({py} -c "import torch; print(torch.__version__.split(\'+\')[0])")"', log)
-        if sh(f'{py} -c "import gigaam"', log):
-            return "GigaAM не импортируется: " + log_tail(log), None
-    worker = Path(__file__).with_name("asr_worker.py")
-    if not worker.exists():
-        worker = drive / "asr_worker.py"
-    return None, [str(py), str(worker), "--model", acfg["model"], "--device", acfg["device"],
-                  "--max-s", str(acfg["max_s"])]
-
-
 class ColabModel:
     def __init__(self, adapter_dir: Path, load_4bit: bool, ctx: int, new_tokens: int, repetition_penalty: float = 1.0):
         from unsloth import FastLanguageModel
@@ -868,7 +814,7 @@ class ColabModel:
 
 
 def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool, preset_default: str = "A",
-             voice: Voice | None = None, vcfg: dict | None = None, ears: Ears | None = None):
+             voice: Voice | None = None, vcfg: dict | None = None):
     import gradio as gr
     try:
         bot = gr.Chatbot(type="messages", height=520, show_label=False)
@@ -898,15 +844,6 @@ def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool, pr
         return gr.update(value=r["path"], label=f"Голос · синтетический · {r['seconds']} с звука, "
                                                 f"синтез {r['compute_s']} с")
 
-    def hear_in(path):
-        """The recording → the text box (then sent as a typed question). An error stays in the microphone's label."""
-        r = ears.hear(path) if ears is not None else {"error": MIC_OFF}
-        chat.log.write({"event": "asr", **{k: r.get(k) for k in ("seconds", "compute_s", "pieces", "error")},
-                        "chars": len(r.get("text") or "")})
-        if r.get("error"):
-            return "", gr.update(value=None, label=f"Микрофон: {r['error']}")
-        return r["text"].strip(), gr.update(value=None, label=f"Микрофон · распознано за {r['compute_s']} с")
-
     def notices(hist):
         with chat.lock:
             items, chat.notices[:] = list(chat.notices), []
@@ -930,15 +867,6 @@ def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool, pr
             speak = gr.Checkbox(label="Голос (синтетический)", value=voice is not None, interactive=voice is not None)
         audio = gr.Audio(label="Голос" if voice is not None else VOICE_OFF, autoplay=True, interactive=False,
                          type="filepath")
-        if ears is not None:
-            try:
-                mic = gr.Audio(sources=["microphone"], type="filepath", label="Спросить голосом (нажмите, говорите, "
-                                                                              "остановите запись)")
-            except TypeError:  # gradio 3
-                mic = gr.Audio(source="microphone", type="filepath", label="Спросить голосом")
-            mic.stop_recording(hear_in, [mic], [box, mic], concurrency_limit=1, concurrency_id="asr").then(
-                respond, [box, bot, brain, preset], [bot, box], concurrency_limit=1, concurrency_id="chat").then(
-                voice_out, [speak], [audio], concurrency_limit=1, concurrency_id="voice")
         for ev in (box.submit, send.click):
             ev(respond, [box, bot, brain, preset], [bot, box], concurrency_limit=1, concurrency_id="chat").then(
                 voice_out, [speak], [audio], concurrency_limit=1, concurrency_id="voice")
@@ -1003,8 +931,6 @@ def main(argv=None) -> int:
     ap.add_argument("--variants", default="", help="with --selftest: presets to compare, e.g. A,B,C or D")
     ap.add_argument("--voice", choices=["on", "off"], default="on",
                     help="load the voice when chat_config.json has a voice block (off: text only, faster start)")
-    ap.add_argument("--mic", choices=["on", "off"], default="on",
-                    help="ask by voice: GigaAM speech-to-text on the CPU (off: text box only, faster start)")
     ap.add_argument("--brain", choices=["on", "off"], default=None,
                     help="brain switch state at start (the config's brain_default otherwise); it can be flipped in the chat")
     a = ap.parse_args(argv)
@@ -1040,18 +966,6 @@ def main(argv=None) -> int:
         vsetup.append(threading.Thread(target=lambda: vsetup.append(setup_voice(a.drive, vcfg, WORK / "tts-setup.log")),
                                        daemon=True))
         vsetup[0].start()
-    acfg = {**ASR, **cfg.get("asr", {})}
-    ears = Ears(acfg["timeout_s"]) if a.mic == "on" and not a.selftest else None
-    if ears is not None:  # CPU only: installs and loads in the background, ready long before the text model
-
-        def start_ears():
-            alog = WORK / "asr-setup.log"
-            res = setup_asr(a.drive, acfg, alog)
-            ears.fail(res[0]) if res[0] else ears.start(res[1])
-            if ears.state != "ready" and alog.exists():  # the agent reads it from Drive without a cell
-                shutil.copyfile(alog, a.drive / "logs" / f"asr-setup-{stamp}.log")
-            print(f"  микрофон: {ears.state} {ears.reason} {ears.info}".rstrip(), flush=True)
-        threading.Thread(target=start_ears, daemon=True).start()
     print(f"[3/5] загружаю модель {m['base']} + адаптер…", flush=True)
     model = ColabModel(adir / "adapter", m["load_4bit"], max(p.ctx for p in PRESETS.values()) + LONG_TOKENS,
                        lim.get("new_tokens", 400), lim.get("repetition_penalty", 1.0))
@@ -1109,7 +1023,7 @@ def main(argv=None) -> int:
     log.write({"event": "start", "model": tag, "base": m["base"], "snapshot": cfg["snapshot_utc"],
                "brain": err or "ok", "load_s": round(time.monotonic() - t_start)})
     demo = build_ui(chat, header, brain_at_start(a.brain, cfg), brain is not None, cfg.get("chat_preset", "A"),
-                    voice, vcfg, ears)
+                    voice, vcfg)
     demo.queue(default_concurrency_limit=1)
     demo.launch(server_name="0.0.0.0", server_port=a.port, share=False, prevent_thread_lock=True, inline=False,
                 quiet=True)
@@ -1117,9 +1031,8 @@ def main(argv=None) -> int:
           f"сессия закончится сама через {lim.get('idle_min', 20)} мин без сообщений "
           f"или {lim.get('total_min', 60)} мин всего.", flush=True)
     from google.colab import output
-    if ears is not None:  # Colab's output frame does not pass the microphone on to a frame inside it
-        print("Микрофон работает только в отдельной вкладке (браузер спросит разрешение):", flush=True)
-        output.serve_kernel_port_as_window(a.port, anchor_text="открыть чат в отдельной вкладке")
+    # the owner (2026-12-15): the chat inside the cell is cramped; the same chat in its own tab, the cell as fallback
+    output.serve_kernel_port_as_window(a.port, anchor_text="открыть чат в отдельной вкладке")
     output.serve_kernel_port_as_iframe(a.port, height=760)
     reason = "timer"
     try:

@@ -230,7 +230,7 @@ def main(argv=None) -> int:
             s = json.loads((src.parent / m.get("summary", "summary.json")).read_text(encoding="utf-8"))
             models[tag] = {"base": m["base"], "load_4bit": m["load_4bit"], "adapter_tar": f"adapter-{tag}.tar",
                            "run_id": m["run"], "pairs": s.get("pairs")}
-        for f in ("chat_colab.py", "tts_worker.py", "asr_worker.py"):
+        for f in ("chat_colab.py", "tts_worker.py"):
             shutil.copyfile(ROOT / "scripts" / f, a.out / f)
         n_words = write_words(a.out / "words.json.gz")
         titles = build_titles(export)
