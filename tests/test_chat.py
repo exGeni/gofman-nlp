@@ -183,7 +183,7 @@ class FakeModel:
     def count(self, msgs):
         return words(msgs)
 
-    def stream(self, msgs, max_new=None, time_s=None):
+    def stream(self, msgs, max_new=None, time_s=None, stop=None):
         self.seen.append(msgs)
         self.max_new.append(max_new)
         if self.fail_on and self.fail_on in msgs[-1]["content"]:

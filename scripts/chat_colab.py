@@ -419,6 +419,61 @@ def clean(text: str) -> str:
     return text.strip()
 
 
+# ---------- a degenerate loop in the answer ----------
+# First live chat (2026-12-15, 9b-long, preset C): the answer ended in hundreds of «Вот.» with repetition_penalty
+# 1.1. Neither a higher penalty nor no_repeat_ngram_size fits: HF applies both to the prompt too, where the
+# brain puts the author's own words. So the chat watches the answer, stops generation and cuts the loop off.
+WORD_RE = re.compile(r"\w+")
+LOOP_GRAM, LOOP_WIN, LOOP_SHARE = 5, 60, 0.5     # in the last 60 words, over half of the 5-grams are repeats
+LOOP_FEW_WIN, LOOP_FEW = 30, 3                   # or the last 30 words hold at most 3 different words
+LOOP_MAX_PERIOD = 20
+
+
+def _words(text: str) -> list[tuple[str, int]]:
+    """(lowercased word, end offset) for every word; case and punctuation do not count."""
+    return [(m.group().lower(), m.end()) for m in WORD_RE.finditer(text)]
+
+
+def _cut_after(text: str, end: int) -> int:
+    """The offset just past the word ending at `end` and its closing punctuation («вот.» keeps its dot)."""
+    while end < len(text) and text[end] in ".,!?…;:»)\"":
+        end += 1
+    return end
+
+
+def loop_cut(text: str) -> int | None:
+    """None for ordinary text. For a text that ends in a degenerate loop: the offset to cut at, keeping one pass
+    of the repeated unit. Only full windows count, so short answers and fillers («ну», «вот») are never cut."""
+    ws = _words(text)
+    w = [x for x, _ in ws]
+    n = len(w)
+    few = n >= LOOP_FEW_WIN and len(set(w[-LOOP_FEW_WIN:])) <= LOOP_FEW
+    grams = [tuple(w[i:i + LOOP_GRAM]) for i in range(max(n - LOOP_WIN, 0), n - LOOP_GRAM + 1)]
+    rep = n >= LOOP_WIN and grams and (len(grams) - len(set(grams))) / len(grams) > LOOP_SHARE
+    if not (few or rep):
+        return None
+    best = None  # (start, period) of the longest periodic tail: w[i] == w[i + p] for every i from start on
+    for p in range(1, min(LOOP_MAX_PERIOD, n // 3) + 1):
+        k = n - p
+        while k > 0 and w[k - 1] == w[k - 1 + p]:
+            k -= 1
+        if n - k >= 3 * p and (best is None or k < best[0]):
+            best = (k, p)
+    if best is not None:
+        k, p = best
+        return _cut_after(text, ws[k + p - 1][1])
+    if few:  # irregular repeats of a few words: keep the first word of that tail
+        tail = set(w[-LOOP_FEW_WIN:])
+        k = n - LOOP_FEW_WIN
+        while k > 0 and w[k - 1] in tail:
+            k -= 1
+        return _cut_after(text, ws[k][1])
+    win = grams  # near-periodic loop: keep through the first occurrence of its most frequent 5-gram
+    top = max(set(win), key=win.count)
+    i = max(n - LOOP_WIN, 0) + win.index(top)
+    return _cut_after(text, ws[i + LOOP_GRAM - 1][1])
+
+
 # ---------- session clock and log ----------
 
 class Session:
@@ -655,15 +710,26 @@ class Chat:
                                           ps.prompt)
         used = pages_in(used_entries)
         edge_set = {l for p in (recall.pages if recall else []) for l in p.edge_lines}
-        text, err = "", None
+        text, err, frozen = "", None, None
+        stop = threading.Event()
         t0 = time.monotonic()
         try:
-            for piece in self.model.stream(msgs, max_new=nt, time_s=time_s):
+            for piece in self.model.stream(msgs, max_new=nt, time_s=time_s, stop=stop):
                 text += piece
-                yield clean(text) or STATUS_WRITE
+                if frozen is not None:
+                    continue  # drain: generation stops at its next token, the GPU is released after it
+                shown_now = clean(text)
+                c = loop_cut(shown_now)
+                if c is not None:
+                    frozen = shown_now[:c].rstrip()
+                    stop.set()
+                    yield frozen or STATUS_WRITE
+                else:
+                    yield shown_now or STATUS_WRITE
         except Exception as e:  # one bad message must not end the session
             err = f"{type(e).__name__}: {e}"[:300]
-        answer = clean(text)
+        full = clean(text)
+        answer = frozen if frozen is not None else full
         note = note_for(brain_on and self.brain is not None, recall, used)
         shown = (answer or "") + (f"\n\n_{MODEL_ERROR}_" if err else "") + f"\n\n{note}"
         self.history += [{"role": "user", "content": user}, {"role": "assistant", "content": answer}]
@@ -673,7 +739,8 @@ class Chat:
                         "brain_log": recall.log if recall and recall.log else None,
                         "pages_found": [p.slug for p in recall.pages] if recall else [], "pages_used": used,
                         "user": user, "answer": answer, "error": err, "gen_s": round(time.monotonic() - t0, 1),
-                        "answer_words": len(answer.split()), "edges_used": sum(l in edge_set for _, l in used_entries),
+                        "answer_words": len(answer.split()), "loop_cut": frozen is not None,
+                        "loop_words_cut": len(full.split()) - len(answer.split()), "edges_used": sum(l in edge_set for _, l in used_entries),
                         "settings": {**asdict(ps), "new_tokens": nt, "time_s": time_s, "temperature": TEMPERATURE,
                                      "top_p": TOP_P, "top_k": TOP_K, "thinking": False}, **(meta or {})})
         self.session.touch()
@@ -783,13 +850,15 @@ class ColabModel:
     def count(self, msgs: list[dict]) -> int:
         return len(self.tok(self._prompt(msgs))["input_ids"])
 
-    def stream(self, msgs: list[dict], max_new: int | None = None, time_s: float = 180.0):
+    def stream(self, msgs: list[dict], max_new: int | None = None, time_s: float = 180.0,
+               stop: threading.Event | None = None):
         from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
         deadline = time.monotonic() + time_s
+        stop = stop or threading.Event()
 
-        class Until(StoppingCriteria):
+        class Until(StoppingCriteria):  # the deadline, or the chat saw a loop
             def __call__(self, *a, **k):
-                return time.monotonic() > deadline
+                return stop.is_set() or time.monotonic() > deadline
         ids = self.tok(self._prompt(msgs), return_tensors="pt").to(self.model.device)
         streamer = TextIteratorStreamer(self.tok, skip_prompt=True, skip_special_tokens=True, timeout=time_s)
         err: list[BaseException] = []
