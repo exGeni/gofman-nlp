@@ -42,7 +42,13 @@ GBRAIN_REF = "github:garrytan/gbrain#c7d55c1"
 BUN_VERSION = "1.4.5"
 UNSLOTH_VERSION = "2026.12.3"
 MODELS = {"4b": {"base": "unsloth/Qwen3.5-4B", "load_4bit": False, "run": "4b16-20261204T141816"},
-          "9b": {"base": "unsloth/Qwen3.5-9B", "load_4bit": True, "run": "9b4-20261204T143329"}}
+          "9b": {"base": "unsloth/Qwen3.5-9B", "load_4bit": True, "run": "9b4-20261204T143329"},
+          # step D (long-form monologues): trained on the agent's Colab run, kept in the WSL chat folder
+          "9b-long": {"base": "unsloth/Qwen3.5-9B", "load_4bit": True, "run": "9b4long-20261205T052921",
+                      "dir": CHAT / "out-v2-d", "tar": "adapter-9b-long.tar", "summary": "ft_summary.json"}}
+# Voice in the chat (voice-in-chat plan, 2026-12-05): run 3, epoch 2 of the fine-tuned Qwen3-TTS, copied once to
+# My Drive/gofman-voice/run3 (3.8 GB, never packed). max_chars: how much of an answer is voiced.
+VOICE = {"dir": "gofman-voice/run3", "speaker": "author", "max_chars": 800, "batch": 8, "timeout_s": 240}
 LIMITS = {"idle_min": 20, "total_min": 60, "warn_min": 2, "brain_s": 20, "block_words": 600, "turns": 6,
           "ctx": 4096, "new_tokens": 400, "repetition_penalty": 1.1}
 PATTERNS = {
@@ -183,7 +189,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--archive", type=Path)
     ap.add_argument("--out", type=Path, default=ROOT / "exports" / "chat" / "pack")
-    ap.add_argument("--default-model", choices=list(MODELS), default="9b")
+    ap.add_argument("--default-model", choices=list(MODELS), default="9b-long")
     ap.add_argument("--brain-off", action="store_true", help="brain checkbox off by default (on since the agent's read, 2026-12-04)")
     a = ap.parse_args(argv)
     try:
@@ -219,12 +225,13 @@ def main(argv=None) -> int:
             shutil.copyfile(arc, a.out / arc.name)
         models = {}
         for tag, m in MODELS.items():
-            src = ROOT / "exports" / "trial" / m["run"] / "adapter.tar"
+            src = m["dir"] / m["tar"] if "dir" in m else ROOT / "exports" / "trial" / m["run"] / "adapter.tar"
             shutil.copyfile(src, a.out / f"adapter-{tag}.tar")
-            s = json.loads((src.parent / "summary.json").read_text(encoding="utf-8"))
+            s = json.loads((src.parent / m.get("summary", "summary.json")).read_text(encoding="utf-8"))
             models[tag] = {"base": m["base"], "load_4bit": m["load_4bit"], "adapter_tar": f"adapter-{tag}.tar",
                            "run_id": m["run"], "pairs": s.get("pairs")}
-        shutil.copyfile(ROOT / "scripts" / "chat_colab.py", a.out / "chat_colab.py")
+        for f in ("chat_colab.py", "tts_worker.py", "asr_worker.py"):
+            shutil.copyfile(ROOT / "scripts" / f, a.out / f)
         n_words = write_words(a.out / "words.json.gz")
         titles = build_titles(export)
         (a.out / "titles.json").write_text(json.dumps(titles, ensure_ascii=False), encoding="utf-8")
@@ -237,7 +244,8 @@ def main(argv=None) -> int:
                "brain_cmd": "search", "brain_default": not a.brain_off,
                "author_slug": AUTHOR_SLUG, "chat_preset": "C", "warmup_query": warm,
                "latency_s_wsl": {"search": [3.6, 6.4], "get": 2.9, "restore": restore_s},
-               "default_model": a.default_model, "models": models, "limits": LIMITS}
+               "default_model": a.default_model, "models": models, "limits": LIMITS,
+               "voice": VOICE}
         (a.out / "chat_config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
     except Refused as e:
         print(f"CHAT_REFUSED: {e}", file=sys.stderr)

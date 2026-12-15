@@ -20,6 +20,9 @@ message for this turn only (never into the history), fitted after the chat templ
 Under every answer one note: "мозг выключен", "в мозге ничего не найдено", "мозг не ответил · ответ без контекста"
 or "страницы, переданные модели (не цитаты)" with the pages that went into the prompt. One message at a time.
 
+Voice out (tts_worker.py, the fine-tuned Qwen3-TTS) and voice in (asr_worker.py, GigaAM on the CPU: the recorded
+question becomes the text message) run as separate processes in their own venvs; either failing leaves text chat.
+
 Session: 20 minutes without a message or 60 in total → "сессия завершена", the log is closed and the VM released
 (google.colab.runtime.unassign); a warning 2 minutes before the idle cutoff. Every answer is appended to
 gofman-chat/logs/chat-<utc>.jsonl on Drive with synthetic: true.
@@ -38,6 +41,7 @@ import sys
 import tarfile
 import threading
 import time
+import queue
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -47,6 +51,14 @@ DRIVE = Path("/content/drive/MyDrive/gofman-chat")
 WORK = Path("/content/gofman-chat")
 BRAIN_HOME = Path("/content/brain")
 BUN_BIN = Path("/root/.bun/bin")
+TTS_ENV = Path("/content/ttsenv")
+TTS_OUT = Path("/content/tts")
+ASR_ENV = Path("/content/asrenv")
+# The microphone (owner's choice A2, 2026-12-15): GigaAM at the commit asr_colab.py pins, the e2e model (punctuation
+# and normalised text), on the CPU so the GPU stays with the text model and the voice. chat_config.json "asr" wins.
+ASR = {"model": "v3_e2e_rnnt", "device": "cpu", "max_s": 120, "timeout_s": 120,
+       "pip": "gigaam @ git+https://github.com/salute-developers/GigaAM@e9bbf2e773eedd217c6f0d3b89b9728c41332b7d"}
+GPU_LOCK = threading.Lock()  # one GPU job at a time: an answer or a voicing, never both
 
 NOTE_OFF = "мозг выключен"
 NOTE_EMPTY = "в мозге ничего не найдено"
@@ -481,6 +493,166 @@ def preset_from(cfg: dict) -> Preset:
                   180.0, False, lim.get("turns", 6))
 
 
+# ---------- voice (pure parts tested; the worker is scripts/tts_worker.py) ----------
+
+VOICE_LOADING = "голос ещё загружается"
+VOICE_OFF = "голос не подключён"
+MIC_OFF = "микрофон не подключён"
+MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+URL_RE = re.compile(r"https?://\S+")
+SENT_RE = re.compile(r"(?<=[.!?…])\s+")
+
+
+def speech_text(answer: str) -> str:
+    """The answer as plain text to read aloud: no markdown, links or URLs, one line per paragraph."""
+    t = MD_LINK_RE.sub(r"\1", answer or "")
+    t = URL_RE.sub("", t)
+    t = re.sub(r"[*_#`>|~]+", "", t)
+    return re.sub(r"[ \t]+", " ", t).strip()
+
+
+def sentences_for(answer: str, max_chars: int = 800, max_len: int = 200) -> list[str]:
+    """Sentences to voice, each at most max_len characters (long ones cut at a comma or a space), in all at most
+    max_chars: the rest of the answer stays text only. Always at least one piece when there is text."""
+    out: list[str] = []
+    for para in speech_text(answer).splitlines():
+        for s in SENT_RE.split(para.strip()):
+            s = s.strip()
+            while len(s) > max_len:
+                cut = max(s.rfind(", ", 0, max_len), s.rfind(" ", 0, max_len))
+                cut = cut if cut > max_len // 3 else max_len
+                out.append(s[:cut].rstrip(" ,"))
+                s = s[cut:].lstrip(" ,")
+            if s and re.search(r"\w", s):
+                out.append(s)
+    kept, n = [], 0
+    for s in out:
+        if kept and n + len(s) > max_chars:
+            break
+        kept.append(s)
+        n += len(s) + 1
+    return kept
+
+
+class Voice:
+    """Talks to tts_worker.py over JSON lines. start() is given the worker command once its env is ready;
+    speak() blocks (holding GPU_LOCK) until the wav is written, the timeout passes or the worker dies. A worker
+    that times out or dies is restarted once; after a second failure the voice is off for the session."""
+
+    what, loading, env_extra = "голос", VOICE_LOADING, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
+
+    def __init__(self, timeout_s: float = 240.0, load_timeout_s: float = 600.0):
+        self.timeout_s, self.load_timeout_s = timeout_s, load_timeout_s
+        self.cmd: list[str] | None = None
+        self.proc = None
+        self.lines: queue.Queue = queue.Queue()
+        self.state = "loading"   # loading | ready | failed
+        self.reason = self.loading
+        self.restarts = 0
+        self.info: dict = {}
+        self.n = 0
+
+    def start(self, cmd: list[str]) -> None:
+        self.cmd = cmd
+        self._spawn()
+
+    def fail(self, reason: str) -> None:
+        self.state, self.reason = "failed", reason
+
+    def _spawn(self) -> None:
+        self.lines = queue.Queue()
+        self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                     encoding="utf-8", bufsize=1,
+                                     env={**os.environ, **self.env_extra})
+        q, out = self.lines, self.proc.stdout
+        threading.Thread(target=lambda: [q.put(l) for l in out] + [q.put(None)], daemon=True).start()
+        msg = self._read(self.load_timeout_s)
+        if msg and msg.get("ready"):
+            self.state, self.reason, self.info = "ready", "", msg
+        else:
+            self._kill()
+            self.fail(f"{self.what} не загрузился: " + ((msg or {}).get("fatal") or "нет ответа"))
+
+    def _read(self, timeout: float) -> dict | None:
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            try:
+                line = self.lines.get(timeout=left)
+            except queue.Empty:
+                return None
+            if line is None:
+                return None
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue  # a library's stray print
+
+    def _kill(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+
+    def speak(self, answer: str, max_chars: int = 800, batch: int = 8) -> dict:
+        """{"path", "seconds", "compute_s", ...} or {"error": reason}."""
+        if self.state != "ready":
+            return {"error": self.reason}
+        sents = sentences_for(answer, max_chars)
+        if not sents:
+            return {"error": "нечего озвучивать"}
+        self.n += 1
+        with GPU_LOCK:
+            msg = self._ask({"id": f"t{self.n}", "sentences": sents, "batch": batch})
+        if msg is None:
+            return {"error": self._restart("голос отключён: синтез дважды не ответил", "синтез не ответил вовремя")}
+        return {**msg, "chars": sum(len(s) for s in sents)}
+
+    def _ask(self, req: dict) -> dict | None:
+        """Send one request; its answer, or None when the worker is gone or silent past the timeout."""
+        try:
+            self.proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            self.proc.stdin.flush()
+            msg = self._read(self.timeout_s)
+        except (BrokenPipeError, OSError):
+            msg = None
+        while msg is not None and msg.get("id") != req["id"]:  # a late answer to an earlier, timed-out request
+            msg = self._read(self.timeout_s)
+        return msg
+
+    def _restart(self, off_reason: str, error: str) -> str:
+        """After a silent or dead worker: restart once; a second failure turns this worker off for the session."""
+        self._kill()
+        if self.restarts >= 1:
+            self.fail(off_reason)
+        else:
+            self.restarts += 1
+            self._spawn()
+        return error
+
+
+class Ears(Voice):
+    """The microphone: asr_worker.py (GigaAM on the CPU, so no GPU_LOCK) turns a recording into the question's
+    text. Same worker handling as Voice: one restart, then the microphone is off and the text box still works."""
+
+    what, loading, env_extra = "микрофон", "распознавание речи ещё загружается", {}
+
+    def hear(self, path: str | None) -> dict:
+        """{"text", "seconds", "compute_s"} or {"error": reason}."""
+        if not path:
+            return {"error": "нет записи"}
+        if self.state != "ready":
+            return {"error": self.reason}
+        self.n += 1
+        msg = self._ask({"id": f"a{self.n}", "path": str(path)})
+        if msg is None:
+            return {"error": self._restart("микрофон отключён: распознавание дважды не ответило",
+                                           "распознавание не ответило вовремя")}
+        if not msg.get("error") and not (msg.get("text") or "").strip():
+            return {**msg, "error": "в записи не распознано ни слова"}
+        return msg
+
+
 # ---------- one chat turn (UI-free, tested with fakes) ----------
 
 class Chat:
@@ -566,6 +738,52 @@ def setup_brain(cfg: dict, archive: Path, log: Path) -> str | None:
     return None
 
 
+def setup_voice(drive: Path, vcfg: dict, log: Path) -> tuple[str | None, list[str] | None]:
+    """Copy the voice checkpoint from Drive and make a venv for qwen-tts on top of Colab's torch.
+    Returns (error line, None) or (None, the worker command)."""
+    src = drive.parent / vcfg["dir"]
+    if not (src / "model.safetensors").exists():
+        return f"нет модели голоса на Диске: {vcfg['dir']}", None
+    dst = Path("/content/voice-ckpt")
+    if not (dst / "model.safetensors").exists() or (dst / "model.safetensors").stat().st_size != \
+            (src / "model.safetensors").stat().st_size:
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(src, dst)
+    py = TTS_ENV / "bin" / "python"
+    if not py.exists() and sh(f"python3 -m venv --system-site-packages {TTS_ENV} || "
+                              f"uv venv --system-site-packages --seed {TTS_ENV}", log):
+        return "не создалось окружение для голоса", None
+    if sh(f"{py} -m pip install -q qwen-tts soundfile", log):
+        return "qwen-tts не установился", None
+    worker = Path(__file__).with_name("tts_worker.py")
+    if not worker.exists():
+        worker = drive / "tts_worker.py"
+    return None, [str(py), str(worker), "--ckpt", str(dst), "--out", str(TTS_OUT), "--speaker", vcfg["speaker"]]
+
+
+def setup_asr(drive: Path, acfg: dict, log: Path) -> tuple[str | None, list[str] | None]:
+    """A venv for GigaAM on top of Colab's torch (its numpy/onnx/hydra pins stay out of the unsloth env).
+    torchaudio must match the torch it sits on: when the venv cannot import it, the matching version is installed.
+    Returns (error line, None) or (None, the worker command)."""
+    if not shutil.which("ffmpeg"):
+        return "нет ffmpeg на машине", None
+    py = ASR_ENV / "bin" / "python"
+    if not py.exists() and sh(f"python3 -m venv --system-site-packages {ASR_ENV} || "
+                              f"uv venv --system-site-packages --seed {ASR_ENV}", log):
+        return "не создалось окружение для распознавания", None
+    if sh(f'{py} -m pip install -q "{acfg["pip"]}" soundfile', log):
+        return "GigaAM не установился", None
+    if sh(f'{py} -c "import torchaudio"', log) and sh(
+            f'{py} -m pip install -q "torchaudio==$({py} -c "import torch; print(torch.__version__.split(\'+\')[0])")"',
+            log):
+        return "torchaudio не установился", None
+    worker = Path(__file__).with_name("asr_worker.py")
+    if not worker.exists():
+        worker = drive / "asr_worker.py"
+    return None, [str(py), str(worker), "--model", acfg["model"], "--device", acfg["device"],
+                  "--max-s", str(acfg["max_s"])]
+
+
 class ColabModel:
     def __init__(self, adapter_dir: Path, load_4bit: bool, ctx: int, new_tokens: int, repetition_penalty: float = 1.0):
         from unsloth import FastLanguageModel
@@ -609,16 +827,18 @@ class ColabModel:
             except BaseException as e:  # noqa: BLE001 - re-raised in the caller's thread
                 err.append(e)
                 streamer.end()
-        th = threading.Thread(target=run, daemon=True)
-        th.start()
-        for piece in streamer:
-            yield piece
-        th.join(5)
+        with GPU_LOCK:
+            th = threading.Thread(target=run, daemon=True)
+            th.start()
+            for piece in streamer:
+                yield piece
+            th.join(5)
         if err:
             raise err[0]
 
 
-def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool, preset_default: str = "A"):
+def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool, preset_default: str = "A",
+             voice: Voice | None = None, vcfg: dict | None = None, ears: Ears | None = None):
     import gradio as gr
     try:
         bot = gr.Chatbot(type="messages", height=520, show_label=False)
@@ -635,6 +855,27 @@ def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool, pr
         for shown in chat.turn(msg, bool(brain_on) and brain_ready, PRESETS.get(preset_name)):
             hist[-1] = {"role": "assistant", "content": shown}
             yield hist, ""
+
+    def voice_out(on):
+        if not on or voice is None or chat.session.ended:
+            return gr.update(value=None, label="Голос")
+        last = chat.history[-1]["content"] if chat.history and chat.history[-1]["role"] == "assistant" else ""
+        r = voice.speak(last, (vcfg or {}).get("max_chars", 800), (vcfg or {}).get("batch", 8))
+        chat.log.write({"event": "voice", **{k: r.get(k) for k in ("path", "seconds", "compute_s", "chars",
+                                                                   "sentences", "batch", "error")}})
+        if r.get("error"):
+            return gr.update(value=None, label=f"Голос: {r['error']}")
+        return gr.update(value=r["path"], label=f"Голос · синтетический · {r['seconds']} с звука, "
+                                                f"синтез {r['compute_s']} с")
+
+    def hear_in(path):
+        """The recording → the text box (then sent as a typed question). An error stays in the microphone's label."""
+        r = ears.hear(path) if ears is not None else {"error": MIC_OFF}
+        chat.log.write({"event": "asr", **{k: r.get(k) for k in ("seconds", "compute_s", "pieces", "error")},
+                        "chars": len(r.get("text") or "")})
+        if r.get("error"):
+            return "", gr.update(value=None, label=f"Микрофон: {r['error']}")
+        return r["text"].strip(), gr.update(value=None, label=f"Микрофон · распознано за {r['compute_s']} с")
 
     def notices(hist):
         with chat.lock:
@@ -656,8 +897,21 @@ def build_ui(chat: Chat, header: str, brain_default: bool, brain_ready: bool, pr
                                           ("C: подробный рассказ + связи из графа", "C")],
                                  value=preset_default if preset_default in ("A", "B", "C") else "A",
                                  label="Режим ответа", scale=2)
+            speak = gr.Checkbox(label="Голос (синтетический)", value=voice is not None, interactive=voice is not None)
+        audio = gr.Audio(label="Голос" if voice is not None else VOICE_OFF, autoplay=True, interactive=False,
+                         type="filepath")
+        if ears is not None:
+            try:
+                mic = gr.Audio(sources=["microphone"], type="filepath", label="Спросить голосом (нажмите, говорите, "
+                                                                              "остановите запись)")
+            except TypeError:  # gradio 3
+                mic = gr.Audio(source="microphone", type="filepath", label="Спросить голосом")
+            mic.stop_recording(hear_in, [mic], [box, mic], concurrency_limit=1, concurrency_id="asr").then(
+                respond, [box, bot, brain, preset], [bot, box], concurrency_limit=1, concurrency_id="chat").then(
+                voice_out, [speak], [audio], concurrency_limit=1, concurrency_id="voice")
         for ev in (box.submit, send.click):
-            ev(respond, [box, bot, brain, preset], [bot, box], concurrency_limit=1, concurrency_id="chat")
+            ev(respond, [box, bot, brain, preset], [bot, box], concurrency_limit=1, concurrency_id="chat").then(
+                voice_out, [speak], [audio], concurrency_limit=1, concurrency_id="voice")
         gr.Timer(5).tick(notices, [bot], [bot], concurrency_limit=1, concurrency_id="chat")
     return demo
 
@@ -669,7 +923,7 @@ def read_conversations(path: Path) -> list[list[str]]:
 
 
 def selftest(path: Path, model, brain: Brain | None, cfg: dict, tag: str, out: Path,
-             variants: list[str] | None = None, start_conv: int = 0) -> int:
+             variants: list[str] | None = None, start_conv: int = 0, voice: Voice | None = None) -> int:
     """The agent's comparison run: every conversation under each preset, brain on. Without variants: the
     revision 5 read (brain off, then on, today's settings). A line starting with "!long " asks for a full
     monologue: LONG_TOKENS new tokens. Each user message gets the same seed in every variant."""
@@ -690,6 +944,16 @@ def selftest(path: Path, model, brain: Brain | None, cfg: dict, tag: str, out: P
                 last = list(chat.turn(msg, brain_on, ps, LONG_TOKENS if long else None,
                                       {"variant": name, "conv": ci, "msg_i": mi}))[-1]
                 print(f"\n### {name} | {msg}\n{last}", flush=True)
+                if voice is not None:
+                    vc = cfg.get("voice", {})
+                    for b in ([1, vc.get("batch", 8)] if ci == 0 and mi == 0 else [vc.get("batch", 8)]):
+                        r = voice.speak(chat.history[-1]["content"], vc.get("max_chars", 800), b)
+                        if r.get("path"):
+                            dst = out.parent / f"voice-{name}-{ci}-{mi}-b{b}.wav"
+                            shutil.copyfile(r["path"], dst)
+                            r["path"] = str(dst)
+                        log.write({"event": "voice", "variant": name, "conv": ci, "msg_i": mi, **r})
+                        print(f"VOICE b={b} {json.dumps(r, ensure_ascii=False)}", flush=True)
     print(f"SELFTEST done: {out}")
     return 0
 
@@ -707,6 +971,10 @@ def main(argv=None) -> int:
     ap.add_argument("--selftest", type=Path, help="no UI: run these conversations with the brain off and on")
     ap.add_argument("--start-conv", type=int, default=0, help="with --selftest: resume from this conversation")
     ap.add_argument("--variants", default="", help="with --selftest: presets to compare, e.g. A,B,C or D")
+    ap.add_argument("--voice", choices=["on", "off"], default="on",
+                    help="load the voice when chat_config.json has a voice block (off: text only, faster start)")
+    ap.add_argument("--mic", choices=["on", "off"], default="on",
+                    help="ask by voice: GigaAM speech-to-text on the CPU (off: text box only, faster start)")
     ap.add_argument("--brain", choices=["on", "off"], default=None,
                     help="brain switch state at start (the config's brain_default otherwise); it can be flipped in the chat")
     a = ap.parse_args(argv)
@@ -735,6 +1003,22 @@ def main(argv=None) -> int:
     if sh(f'pip install -q "unsloth=={cfg["unsloth_version"]}" gradio', setup_log):
         print(f"pip не справился, подробности в {setup_log}")
         return 1
+    vcfg = cfg.get("voice") if a.voice == "on" else None
+    voice = Voice(vcfg.get("timeout_s", 240)) if vcfg else None
+    vsetup: list = []
+    if voice is not None:  # env + checkpoint copy now, in the background; the worker starts after the text model
+        vsetup.append(threading.Thread(target=lambda: vsetup.append(setup_voice(a.drive, vcfg, setup_log)),
+                                       daemon=True))
+        vsetup[0].start()
+    acfg = {**ASR, **cfg.get("asr", {})}
+    ears = Ears(acfg["timeout_s"]) if a.mic == "on" and not a.selftest else None
+    if ears is not None:  # CPU only: installs and loads in the background, ready long before the text model
+
+        def start_ears():
+            res = setup_asr(a.drive, acfg, setup_log)
+            ears.fail(res[0]) if res[0] else ears.start(res[1])
+            print(f"  микрофон: {ears.state} {ears.reason} {ears.info}".rstrip(), flush=True)
+        threading.Thread(target=start_ears, daemon=True).start()
     print(f"[3/5] загружаю модель {m['base']} + адаптер…", flush=True)
     model = ColabModel(adir / "adapter", m["load_4bit"], max(p.ctx for p in PRESETS.values()) + LONG_TOKENS,
                        lim.get("new_tokens", 400), lim.get("repetition_penalty", 1.0))
@@ -762,10 +1046,24 @@ def main(argv=None) -> int:
         print(f"  мозг недоступен: {err}; чат работает без него. Журнал установки: {setup_log}")
     warm = "".join(model.stream([{"role": "user", "content": "Привет! Как дела?"}], max_new=24))
     print(f"  модель: {clean(warm)[:60]!r}")
+    if voice is not None:
+        def start_voice():
+            vsetup[0].join()
+            res = vsetup[1] if len(vsetup) > 1 else ("установка голоса не завершилась", None)
+            if res[0]:
+                voice.fail(res[0])
+            else:
+                voice.start(res[1])
+            print(f"  голос: {voice.state} {voice.reason} {voice.info}".rstrip(), flush=True)
+        vth = threading.Thread(target=start_voice, daemon=True)
+        vth.start()
+        if a.selftest:
+            vth.join()
     if a.selftest:
         vs = [v.strip() for v in a.variants.split(",") if v.strip()]
         name = f"selftest-{tag}" + (f"-{''.join(vs)}" if vs else "")
-        rc = selftest(a.selftest, model, brain, cfg, tag, WORK / f"{name}.jsonl", vs or None, a.start_conv)
+        rc = selftest(a.selftest, model, brain, cfg, tag, WORK / f"{name}.jsonl", vs or None, a.start_conv,
+                      voice if voice is not None and voice.state == "ready" else None)
         shutil.copyfile(WORK / f"{name}.jsonl", a.drive / "logs" / f"{name}-{stamp}.jsonl")
         return rc
     session = Session(lim.get("idle_min", 20) * 60, lim.get("total_min", 60) * 60, lim.get("warn_min", 2) * 60)
@@ -775,7 +1073,8 @@ def main(argv=None) -> int:
               + " · ответы сгенерированы, не слова автора")
     log.write({"event": "start", "model": tag, "base": m["base"], "snapshot": cfg["snapshot_utc"],
                "brain": err or "ok", "load_s": round(time.monotonic() - t_start)})
-    demo = build_ui(chat, header, brain_at_start(a.brain, cfg), brain is not None, cfg.get("chat_preset", "A"))
+    demo = build_ui(chat, header, brain_at_start(a.brain, cfg), brain is not None, cfg.get("chat_preset", "A"),
+                    voice, vcfg, ears)
     demo.queue(default_concurrency_limit=1)
     demo.launch(server_name="0.0.0.0", server_port=a.port, share=False, prevent_thread_lock=True, inline=False,
                 quiet=True)
