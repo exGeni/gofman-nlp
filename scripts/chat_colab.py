@@ -1082,6 +1082,9 @@ def main(argv=None) -> int:
           f"сессия закончится сама через {lim.get('idle_min', 20)} мин без сообщений "
           f"или {lim.get('total_min', 60)} мин всего.", flush=True)
     from google.colab import output
+    if ears is not None:  # Colab's output frame does not pass the microphone on to a frame inside it
+        print("Микрофон работает только в отдельной вкладке (браузер спросит разрешение):", flush=True)
+        output.serve_kernel_port_as_window(a.port, anchor_text="открыть чат в отдельной вкладке")
     output.serve_kernel_port_as_iframe(a.port, height=760)
     reason = "timer"
     try:
